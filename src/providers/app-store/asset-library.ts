@@ -96,6 +96,8 @@ export interface DuoScreenshot {
 	screenshotSetId: string;
 	/** Apple's state of the placement; `FAILED` = it will never be shown. */
 	state: string | null;
+	/** Apple's reasons when the placement failed. */
+	stateDetails?: unknown;
 	url: string;
 	width: number | null;
 }
@@ -237,6 +239,7 @@ export async function listDuoScreenshots(
 				image?.state === "FAILED"
 					? "FAILED"
 					: ((placement.attributes?.state as string) ?? null),
+			stateDetails: placement.attributes?.stateDetails,
 			url: fillTemplateUrl(asset?.templateUrl, asset?.width, asset?.height),
 			width: asset?.width ?? null,
 		};
@@ -316,9 +319,12 @@ export async function addDuoScreenshots(
 			);
 		}
 
-		if (insertAt !== undefined && insertAt < existing.length) {
-			await moveToPosition(client, group, localizationId, added, insertAt);
-		}
+		await settlePlacements(client, group, localizationId, added, {
+			insertAt:
+				insertAt !== undefined && insertAt < existing.length
+					? insertAt
+					: undefined,
+		});
 	} catch (err) {
 		await takeBack(client, localizationId, added, err);
 	}
@@ -326,18 +332,44 @@ export async function addDuoScreenshots(
 	return added.placementIds.map(toScreenshotId);
 }
 
-/** Someone may have changed the listing during the uploads, so it is read again. */
-async function moveToPosition(
+/**
+ * The last step of an upload. A placement can fail on its own after its image
+ * was processed, and someone may have changed the listing during the uploads, so
+ * the listing is read again before it is put in order.
+ */
+async function settlePlacements(
 	client: ApiClient,
 	group: PlacementGroup,
 	localizationId: string,
 	added: AddedAssets,
-	insertAt: number,
+	{ insertAt }: { insertAt: number | undefined },
 ): Promise<void> {
 	const own = added.placementIds.map(toScreenshotId);
-	const others = (await listDuoScreenshots(client, localizationId))
-		.map((screenshot) => screenshot.id)
-		.filter((id) => !own.includes(id));
+	let listed: DuoScreenshot[];
+	try {
+		listed = await listDuoScreenshots(
+			client,
+			localizationId,
+			insertAt === undefined ? OPTIONAL_READ : {},
+		);
+	} catch (err) {
+		if (insertAt !== undefined) throw err;
+		// Not worth taking a finished upload back.
+		log.warn({ err, localizationId }, "Could not check the new placements");
+		return;
+	}
+
+	const failed = listed.find(
+		({ id, state }) => own.includes(id) && state === "FAILED",
+	);
+	if (failed) {
+		throw new Error(
+			`iPhone Duo screenshot was rejected by Apple: ${JSON.stringify(failed.stateDetails ?? [])}`,
+		);
+	}
+	if (insertAt === undefined) return;
+
+	const others = listed.map(({ id }) => id).filter((id) => !own.includes(id));
 
 	await orderPlacements(client, group, localizationId, [
 		...others.slice(0, insertAt),
@@ -354,15 +386,22 @@ async function takeBack(
 	err: unknown,
 ): Promise<never> {
 	const placementIds = new Set(added.placementIds);
+	let unsure = 0;
 	if (added.placing && isAscOutage(err)) {
 		// Apple may have placed the image and only failed to say so.
-		const listed = await listDuoScreenshots(
-			client,
-			localizationId,
-			OPTIONAL_READ,
-		).catch(() => []);
-		for (const { id, imageId } of listed) {
-			if (imageId === added.placing) placementIds.add(toPlacementId(id));
+		try {
+			const found = (await listDuoScreenshots(client, localizationId)).filter(
+				({ id, imageId }) =>
+					imageId === added.placing && !placementIds.has(toPlacementId(id)),
+			);
+			// The image of a copy is not ours alone: somebody else may have placed it.
+			if (added.imageIds.includes(added.placing)) {
+				for (const { id } of found) placementIds.add(toPlacementId(id));
+			} else {
+				unsure = found.length;
+			}
+		} catch {
+			unsure = 1;
 		}
 	}
 
@@ -377,7 +416,7 @@ async function takeBack(
 	);
 	return failAfterRollback(
 		err,
-		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length,
+		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length + unsure,
 	);
 }
 

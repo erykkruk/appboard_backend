@@ -87,6 +87,8 @@ interface StoredImage {
 
 /** Everything a test may want to break. A truthy return refuses the request. */
 interface Faults {
+	/** Refuses to commit an uploaded file. */
+	commit?: (path: string) => boolean;
 	create?: (options: CreateOptions) => boolean;
 	/** Applies the request and then fails to answer. */
 	createUnanswered?: (options: CreateOptions) => boolean;
@@ -389,6 +391,9 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			{ attributes }: { attributes?: Record<string, unknown> },
 		) => {
 			calls.push(`commit ${resource.type}/${resource.id}`);
+			if (faults.commit?.(`${resource.type}/${resource.id}`)) {
+				throw appleError(`${resource.type} not committed`, faults.status);
+			}
 			commits.push(attributes ?? {});
 			const target =
 				images.get(resource.id) ??
@@ -403,6 +408,7 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			}
 			target.attributes.imageAsset = await imageAsset(target);
 			target.attributes.state = faults.imageState ?? "PREPARE_FOR_SUBMISSION";
+			target.attributes.assetDeliveryState = { state: "COMPLETE" };
 			return resource as ApiResource;
 		},
 	};
@@ -499,7 +505,14 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			}
 			case "appScreenshots": {
 				const id = nextId("shot");
-				const shot = { attributes: reserve(id, attributes), id, type };
+				const shot = {
+					attributes: {
+						...reserve(id, attributes),
+						assetDeliveryState: { state: "AWAITING_UPLOAD" },
+					},
+					id,
+					type,
+				};
 				const setId = relationId(request, "appScreenshotSet");
 				findSet(setId).items.push(shot);
 				return shot;
@@ -507,6 +520,13 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			default:
 				throw new Error(`Unexpected create ${type}`);
 		}
+	}
+
+	function screenshot(id: string): StoredImage | undefined {
+		return [...sets.values()]
+			.flat()
+			.flatMap((set) => set.items)
+			.find((item) => item.id === id);
 	}
 
 	function findSet(setId: string) {
@@ -549,6 +569,12 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			(placements.get(localizationId) ?? []).map(
 				({ imageId }) => images.get(imageId)?.attributes.fileName,
 			),
+		/** Apple could not process a screenshot of a set: it never gets an image. */
+		failScreenshot: (id: string) => {
+			const { attributes } = screenshot(id) as StoredImage;
+			attributes.assetDeliveryState = { state: "FAILED" };
+			attributes.imageAsset = undefined;
+		},
 		faults,
 		fetchStub: fetchStub as unknown as typeof fetch,
 		images,
@@ -559,11 +585,7 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 				{ id: nextId("pl"), imageId },
 			]);
 		},
-		screenshotName: (id: string) =>
-			[...sets.values()]
-				.flat()
-				.flatMap((set) => set.items)
-				.find((item) => item.id === id)?.attributes.fileName,
+		screenshotName: (id: string) => screenshot(id)?.attributes.fileName,
 		/** Names in a screenshot set of a language, in store order. */
 		setFiles: (localizationId: string, displayType: string) =>
 			sets

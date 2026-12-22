@@ -456,6 +456,21 @@ export interface PublishAllResult {
 	versionLocalizations: { errors?: string[]; published: number };
 }
 
+function deliveryState(attributes: ApiResource["attributes"]): unknown {
+	return (attributes.assetDeliveryState as { state?: string } | undefined)
+		?.state;
+}
+
+/** Apple never got the file or could not process it: there is no image to copy. */
+const NO_IMAGE_STATES: readonly unknown[] = ["AWAITING_UPLOAD", "FAILED"];
+
+/** What one call has added to a screenshot set, to be taken back when it fails. */
+interface AddedToSet {
+	created: { id: string; type: string }[];
+	/** The file whose reservation was requested and not confirmed yet. */
+	reserving?: string;
+}
+
 /** Runs a store request and passes a refusal on with Apple's reason. */
 async function storeCall<T>(work: () => Promise<T>): Promise<T> {
 	try {
@@ -3172,15 +3187,14 @@ export class PublishingService {
 			parts,
 			target,
 		);
-		const created: { id: string; type: string }[] = [];
+		const added: AddedToSet = { created: [] };
 		try {
 			for (const part of partFiles) {
-				created.push(
-					await PublishingService.addToScreenshotSet(
-						client,
-						screenshotSet.id,
-						part,
-					),
+				await PublishingService.addToScreenshotSet(
+					client,
+					screenshotSet.id,
+					part,
+					added,
 				);
 			}
 
@@ -3191,7 +3205,7 @@ export class PublishingService {
 				const { data: current } = await client.readAll(
 					`${path}/appScreenshots`,
 				);
-				const own = new Set(created.map(({ id }) => id));
+				const own = new Set(added.created.map(({ id }) => id));
 				const others = (current ?? [])
 					.filter(({ id }) => !own.has(id))
 					.map(({ id }) => ({ id, type: "appScreenshots" }));
@@ -3201,7 +3215,7 @@ export class PublishingService {
 					{
 						data: [
 							...others.slice(0, insertAt),
-							...created,
+							...added.created,
 							...others.slice(insertAt),
 						],
 					},
@@ -3210,14 +3224,21 @@ export class PublishingService {
 			}
 		} catch (err) {
 			// All or nothing, or a second try would add the parts again.
-			const left = await discardAll(client, created, "screenshot");
 			log.error(
 				{ appId, displayType, err, language },
 				"Failed to split-upload screenshots to App Store Connect",
 			);
-			return storeCall(async () => failAfterRollback(err, left.length));
+			return storeCall(() =>
+				PublishingService.undoSetUpload(
+					client,
+					screenshotSet.id,
+					added,
+					((existingScreenshots ?? []) as ApiResource[]).map(({ id }) => id),
+					err,
+				),
+			);
 		}
-		const screenshotIds = created.map(({ id }) => id);
+		const screenshotIds = added.created.map(({ id }) => id);
 
 		log.info(
 			{
@@ -3528,12 +3549,14 @@ export class PublishingService {
 				problems.push(`iPhone Duo: ${extractAscError(err)}`);
 			}
 		}
+		const noteUnprocessed = (device: string, usable: number, all: number) => {
+			if (usable < all)
+				problems.push(
+					`${device}: Apple could not process ${all - usable} of ${all} screenshots`,
+				);
+		};
 		const duoUsable = duoSource.filter(({ state }) => state !== "FAILED");
-		if (duoUsable.length < duoSource.length) {
-			problems.push(
-				`iPhone Duo: Apple could not process ${duoSource.length - duoUsable.length} of ${duoSource.length} screenshots`,
-			);
-		}
+		noteUnprocessed("iPhone Duo", duoUsable.length, duoSource.length);
 
 		if (
 			setsToProcess.length === 0 &&
@@ -3552,6 +3575,8 @@ export class PublishingService {
 
 		for (const sourceSet of setsToProcess) {
 			if (sourceSet.screenshots.length === 0) continue;
+			const device =
+				DISPLAY_TYPE_NAMES[sourceSet.displayType] ?? sourceSet.displayType;
 
 			const targetSet = targetSets.find(
 				(set) => set.displayType === sourceSet.displayType,
@@ -3563,11 +3588,22 @@ export class PublishingService {
 				);
 				continue;
 			}
+			if (unavailable) {
+				problems.push(`${device}: ${ASC_NOT_ANSWERING}`);
+				continue;
+			}
+
+			const screenshots = sourceSet.screenshots.filter(
+				({ attributes }) =>
+					!NO_IMAGE_STATES.includes(deliveryState(attributes)),
+			);
+			noteUnprocessed(device, screenshots.length, sourceSet.screenshots.length);
+			if (screenshots.length === 0) continue;
 
 			try {
 				copied += await PublishingService.copyScreenshotSet(
 					client,
-					sourceSet,
+					{ ...sourceSet, screenshots },
 					targetSet,
 					targetLoc,
 				);
@@ -3577,20 +3613,22 @@ export class PublishingService {
 					{ appId, detail, displayType: sourceSet.displayType, targetLanguage },
 					"Could not copy a screenshot set",
 				);
-				problems.push(
-					`${DISPLAY_TYPE_NAMES[sourceSet.displayType] ?? sourceSet.displayType}: ${detail}`,
-				);
-				unavailable = isAscOutage(err) || !!errorData(err).unavailable;
-				if (unavailable) break;
+				problems.push(`${device}: ${detail}`);
+				// All of these are writes: a server error is about this set only.
+				unavailable =
+					isAscOutage(err, { write: true }) || !!errorData(err).unavailable;
 			}
 		}
 
-		if (duoUsable.length > 0 && !unavailable) {
+		if (duoUsable.length > 0 && unavailable) {
+			problems.push(`iPhone Duo: ${ASC_NOT_ANSWERING}`);
+		} else if (duoUsable.length > 0) {
 			try {
 				copied += await copyDuoScreenshots(client, duoUsable, targetLoc.id);
 			} catch (err) {
 				problems.push(`iPhone Duo: ${extractAscError(err)}`);
-				unavailable = isAscOutage(err) || !!errorData(err).unavailable;
+				unavailable =
+					isAscOutage(err, { write: true }) || !!errorData(err).unavailable;
 			}
 		}
 
@@ -3626,30 +3664,40 @@ export class PublishingService {
 				})
 			).id;
 
-		const created: { id: string; type: string }[] = [];
+		const added: AddedToSet = { created: [] };
 		try {
 			for (const screenshot of source.screenshots) {
 				const buffer = await PublishingService.downloadScreenshot(screenshot);
-				created.push(
-					await PublishingService.addToScreenshotSet(client, targetSetId, {
+				await PublishingService.addToScreenshotSet(
+					client,
+					targetSetId,
+					{
 						buffer,
 						fileName:
 							(screenshot.attributes.fileName as string) ?? "screenshot.png",
-					}),
+					},
+					added,
 				);
 			}
 		} catch (err) {
-			const left = await discardAll(client, created, "screenshot");
-			failAfterRollback(err, left.length);
+			await PublishingService.undoSetUpload(
+				client,
+				targetSetId,
+				added,
+				[],
+				err,
+			);
 		}
-		return created.length;
+		return added.created.length;
 	}
 
 	private static async addToScreenshotSet(
 		client: ApiClient,
 		screenshotSetId: string,
 		file: { buffer: Buffer; fileName: string },
-	): Promise<{ id: string; type: string }> {
+		added: AddedToSet,
+	): Promise<void> {
+		added.reserving = file.fileName;
 		const screenshot = await client.create({
 			attributes: { fileName: file.fileName, fileSize: file.buffer.length },
 			relationships: {
@@ -3657,8 +3705,43 @@ export class PublishingService {
 			},
 			type: "appScreenshots",
 		});
+		added.created.push({ id: screenshot.id, type: "appScreenshots" });
+		added.reserving = undefined;
 		await uploadAndCommitAsset(client, screenshot, file.buffer, "screenshot");
-		return { id: screenshot.id, type: "appScreenshots" };
+	}
+
+	/** Empties a set of what a failed call added and passes its error on. */
+	private static async undoSetUpload(
+		client: ApiClient,
+		screenshotSetId: string,
+		{ created, reserving }: AddedToSet,
+		before: string[],
+		err: unknown,
+	): Promise<never> {
+		const own = [...created];
+		let unsure = 0;
+		if (reserving && isAscOutage(err)) {
+			// Apple may have made the reservation and only failed to say so. It has
+			// no file yet, so it is nobody's finished screenshot.
+			const known = new Set([...before, ...created.map(({ id }) => id)]);
+			try {
+				const { data } = await client.readAll(
+					`appScreenshotSets/${screenshotSetId}/appScreenshots`,
+				);
+				for (const { attributes, id } of data ?? []) {
+					if (
+						!known.has(id) &&
+						attributes.fileName === reserving &&
+						deliveryState(attributes) === "AWAITING_UPLOAD"
+					)
+						own.push({ id, type: "appScreenshots" });
+				}
+			} catch {
+				unsure = 1;
+			}
+		}
+		const left = await discardAll(client, own, "screenshot");
+		return failAfterRollback(err, left.length + unsure);
 	}
 
 	/** The image of a store screenshot in full size. */

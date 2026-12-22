@@ -300,11 +300,14 @@ export async function discardAll(
 	return left;
 }
 
-/** Passes a failure on and says so when the listing could not be put back. */
-export function failAfterRollback(err: unknown, stillListed: number): never {
-	if (stillListed === 0) throw err;
+/**
+ * Passes a failure on and says so when the listing could not be put back.
+ * `maybeListed` also counts what Apple may have created without saying so.
+ */
+export function failAfterRollback(err: unknown, maybeListed: number): never {
+	if (maybeListed === 0) throw err;
 	buildError("storeApiError", {
-		info: `${extractAscError(err)} (new screenshots that could not be removed again and are still on the listing: ${stillListed})`,
+		info: `${extractAscError(err)} (new screenshots that may still be on the listing: ${maybeListed})`,
 		unavailable: isAscOutage(err),
 	});
 }

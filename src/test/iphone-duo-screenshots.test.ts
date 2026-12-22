@@ -17,6 +17,7 @@ import { AppStoreProvider } from "@/providers/app-store";
 import {
 	addDuoScreenshots,
 	clearDuoGroupCache,
+	copyDuoScreenshots,
 	isDuoScreenshotId,
 	isDuoScreenshotSetId,
 	listDuoScreenshots,
@@ -331,12 +332,96 @@ describe("adding iPhone Duo screenshots", () => {
 		).rejects.toMatchObject({
 			response: {
 				code: "STORE_API_ERROR",
-				data: { info: expect.stringContaining("still on the listing: 2") },
+				data: { info: expect.stringContaining("still be on the listing: 2") },
 			},
 		});
 
 		// Two unanswered deletes are enough to know that the rest will not work.
 		expect(store.calls.filter((c) => c.startsWith("delete "))).toHaveLength(2);
+	});
+
+	it("says that a placement may be left when it cannot look for it", async () => {
+		const store = setUpStore();
+		store.faults.createUnanswered = ({ type }) =>
+			type === "appAssetLibraryPlacements";
+		const attempts: (number | undefined)[] = [];
+		store.faults.read = (path, request) => {
+			if (!path.endsWith("/placements") || !store.duoFiles(EN).length)
+				return false;
+			attempts.push(request?.maxAttempts);
+			return true;
+		};
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("a.png"),
+				localizationId: EN,
+			}),
+		).rejects.toMatchObject({
+			response: {
+				data: { info: expect.stringContaining("still be on the listing: 1") },
+			},
+		});
+		// This read decides what stays in the store: it gets every attempt.
+		expect(attempts).toEqual([undefined]);
+	});
+
+	it("leaves a placement alone that somebody else may have made", async () => {
+		const store = setUpStore();
+		await addDuoScreenshots(store.client, {
+			appleAppId: APPLE_APP_ID,
+			files: await files("a.png", "b.png"),
+			localizationId: EN,
+		});
+		const source = await listDuoScreenshots(store.client, EN);
+		let placed = 0;
+		store.faults.create = ({ type }) => {
+			if (type !== "appAssetLibraryPlacements" || ++placed !== 2) return false;
+			store.place(PL, source[1].imageId);
+			return true;
+		};
+		store.faults.status = 503;
+
+		await expect(
+			copyDuoScreenshots(store.client, source, PL),
+		).rejects.toMatchObject({
+			response: {
+				data: { info: expect.stringContaining("still be on the listing: 1") },
+			},
+		});
+
+		expect(store.duoFiles(PL)).toEqual(["b.png"]);
+	});
+
+	it("takes the upload back when the placement fails after the processing", async () => {
+		const store = setUpStore();
+		store.faults.placementState = "FAILED";
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("wrong-size.png"),
+				localizationId: EN,
+			}),
+		).rejects.toThrow("rejected by Apple");
+
+		expect(store.duoFiles(EN)).toEqual([]);
+		expect(store.images.size).toBe(0);
+	});
+
+	it("keeps a finished upload that it cannot check once more", async () => {
+		const store = setUpStore();
+		store.faults.read = (path) =>
+			path.endsWith("/placements") && store.duoFiles(EN).length > 0;
+
+		await addDuoScreenshots(store.client, {
+			appleAppId: APPLE_APP_ID,
+			files: await files("a.png"),
+			localizationId: EN,
+		});
+
+		expect(store.duoFiles(EN)).toEqual(["a.png"]);
 	});
 
 	it("keeps what somebody else changed during the upload", async () => {
@@ -811,6 +896,83 @@ describe("publishing endpoints with iPhone Duo", () => {
 		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual(["a.png", "b.png"]);
 	});
 
+	it("finds a screenshot of a set that Apple reserved without saying so", async () => {
+		for (const name of ["a.png", "b.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		let created = 0;
+		store.faults.createUnanswered = ({ type }) =>
+			type === "appScreenshots" && ++created === 2;
+
+		expect((await copy()).status).toBe(502);
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual([]);
+
+		created = 0;
+		expect((await split("APP_IPHONE_65", PHONE, 4)).status).toBe(502);
+		expect(store.setFiles(EN, "APP_IPHONE_65")).toEqual(["a.png", "b.png"]);
+	});
+
+	it("counts every screenshot of a set that may be left", async () => {
+		for (const name of ["a.png", "b.png", "c.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		let commits = 0;
+		store.faults.commit = () => ++commits === 3;
+		store.faults.remove = () => true;
+
+		const { body, status } = await copy();
+
+		expect(status).toBe(502);
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toHaveLength(3);
+		expect(body.data.info).toContain("still be on the listing: 3");
+	});
+
+	it("names every device it did not get to", async () => {
+		await upload("APP_IPHONE_65", PHONE, "65.png");
+		await upload("APP_IPHONE_67", { height: 2796, width: 1290 }, "67.png");
+		await upload("APP_IPHONE_55", { height: 2208, width: 1242 }, "55.png");
+		await upload("APP_IPHONE_DUO", OUTER, "duo.png");
+		let created = 0;
+		store.faults.create = ({ type }) =>
+			type === "appScreenshotSets" && ++created === 2;
+		store.faults.status = 429;
+
+		const throttled = (await copy()).body;
+
+		expect(throttled.copied).toBe(1);
+		expect(throttled.results[0].error).toBe(
+			[
+				'iPhone 6.7": appScreenshotSets refused',
+				'iPhone 5.5": not sent, App Store Connect is not answering right now',
+				"iPhone Duo: not sent, App Store Connect is not answering right now",
+			].join("; "),
+		);
+
+		// One server error on a write is about that set only.
+		created = 1;
+		store.faults.status = 503;
+		const hiccup = (await copy()).body;
+		expect(hiccup.copied).toBe(2);
+		expect(hiccup.results[0].error).toBe(
+			'iPhone 6.7": appScreenshotSets refused',
+		);
+	});
+
+	it("copies the rest of a set that has a failed screenshot", async () => {
+		for (const name of ["a.png", "b.png", "c.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		store.failScreenshot((await list()).screenshots[1].externalId);
+
+		const { body } = await copy();
+
+		expect(body.results).toEqual([
+			{
+				copied: 2,
+				error: 'iPhone 6.5": Apple could not process 1 of 3 screenshots',
+				targetLanguage: "pl",
+			},
+		]);
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual(["a.png", "c.png"]);
+	});
+
 	it("leaves out the Duo screenshots Apple could not process and says so", async () => {
 		await upload("APP_IPHONE_DUO", OUTER, "a.png");
 		await upload("APP_IPHONE_DUO", OUTER, "b.png");
@@ -1044,8 +1206,7 @@ describe("publishing endpoints with iPhone Duo", () => {
 
 		it("does not lose track of an upload that cannot be read back", async () => {
 			let reads = 0;
-			store.faults.read = (path) =>
-				path.endsWith("/placements") && ++reads === 2;
+			store.faults.read = (path) => path.endsWith("/placements") && ++reads > 1;
 
 			const uploaded = await provider().uploadAsset(
 				APPLE_APP_ID,
@@ -1058,6 +1219,7 @@ describe("publishing endpoints with iPhone Duo", () => {
 				},
 			);
 
+			store.faults.read = undefined;
 			const [placed] = await listDuoScreenshots(store.client, EN);
 			expect(uploaded).toMatchObject({ externalId: placed.id, url: "" });
 		});
