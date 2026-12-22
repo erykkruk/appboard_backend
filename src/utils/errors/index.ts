@@ -34,3 +34,24 @@ export function buildError(type: keyof typeof errors, data?: ErrorData): never {
 	}
 	throw status(error.status, { code: error.code, data });
 }
+
+/**
+ * Pull a human-readable message out of whatever was thrown. buildError() throws
+ * an Elysia status object whose message lives in `.response.data.info`; native
+ * errors use `.message`; everything else falls back to a JSON snapshot.
+ */
+export function errorMessage(error: unknown): string {
+	if (error instanceof Error && error.message) return error.message;
+	const err = error as Record<string, unknown> | null;
+	const response = err?.response as
+		| { code?: string; data?: { info?: string } }
+		| undefined;
+	if (response?.data?.info) return response.data.info;
+	if (response?.code) return response.code;
+	if (typeof err?.message === "string") return err.message;
+	try {
+		return JSON.stringify(error).slice(0, 500);
+	} catch {
+		return String(error);
+	}
+}
