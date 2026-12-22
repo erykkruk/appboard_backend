@@ -488,7 +488,8 @@ export class PublishingService {
 				.where(eq(appVersions.appId, appId));
 
 			if (cachedVersions.length > 0) {
-				const latest = cachedVersions[0];
+				const latest =
+					cachedVersions.find((v) => v.isEditable) ?? cachedVersions[0];
 				version = {
 					isEditable: latest.isEditable,
 					state: latest.state,

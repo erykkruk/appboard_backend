@@ -2,7 +2,7 @@ import {
 	AppleAdsService,
 	inferAppleGenre,
 } from "@/modules/apple-ads/apple-ads.service";
-import { buildError } from "@/utils/errors";
+import { buildError, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 import {
 	appstoreCompetitors,
@@ -172,7 +172,7 @@ function failedScore(
 		difficulty: 0,
 		difficultyLabel: "no-data",
 		downloads: estimateDownloads(null, country),
-		error: err instanceof Error ? err.message : "Unknown error",
+		error: errorMessage(err),
 		keyword,
 		opportunity: 0,
 		popularity: null,

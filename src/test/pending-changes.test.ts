@@ -78,6 +78,7 @@ interface Overview {
 		changes: { diffs: PendingTextDiff[]; fields: string[]; language: string }[];
 		count: number;
 	};
+	version: { isEditable: boolean; versionString: string } | null;
 }
 
 async function overviewOf(appId: string, request = authRequest) {
@@ -203,6 +204,31 @@ describe("pending text changes in the publishing overview", () => {
 				language: "en-US",
 			},
 		]);
+	});
+
+	it("names the version that can be changed, whichever row comes first", async () => {
+		const appId = await seedApp("app_store");
+		await db.insert(appVersions).values([
+			{
+				appId,
+				externalId: "version-live",
+				isEditable: false,
+				state: "READY_FOR_SALE",
+				versionString: "1.0",
+			},
+			{
+				appId,
+				externalId: "version-next",
+				isEditable: true,
+				state: "PREPARE_FOR_SUBMISSION",
+				versionString: "1.1",
+			},
+		]);
+		const { overview } = await overviewOf(appId);
+		expect(overview.version).toMatchObject({
+			isEditable: true,
+			versionString: "1.1",
+		});
 	});
 
 	it("is not readable from another workspace", async () => {

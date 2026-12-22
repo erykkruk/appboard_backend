@@ -325,6 +325,38 @@ describe("app audit", () => {
 		await waitForReady(appId);
 	});
 
+	it("takes proposals from the audit that speaks the wanted language", async () => {
+		const { appId, storeId } = await seedApp(getTestWorkspaceId());
+		storeIds.push(storeId);
+		const audit = (country: string, language: string) => ({
+			appId,
+			country,
+			report: {
+				keywords: [],
+				language,
+				recommendable: [],
+				store: { issues: [], themes: [] },
+			} as unknown as AppAuditReport,
+			storeScore: 50,
+		});
+		await db
+			.insert(appAudits)
+			.values([audit("de", "de-DE"), audit("us", "en-US"), audit("pl", "pl")]);
+		const countryFor = async (query: string) => {
+			const res = await app.handle(
+				authRequest(
+					`http://localhost/api/apps/${appId}/audit/suggestions${query}`,
+				),
+			);
+			return ((await res.json()) as { country: string }).country;
+		};
+		expect(await countryFor("?language=pl")).toBe("pl");
+		expect(await countryFor("?language=de-AT")).toBe("de");
+		// The home market, when no language is asked for or none fits.
+		expect(await countryFor("")).toBe("us");
+		expect(await countryFor("?language=ja")).toBe("us");
+	});
+
 	it("says that a measurement failed instead of measuring forever", async () => {
 		// The store has never heard of this app: lookup returns nothing.
 		globalThis.fetch = (async (input: RequestInfo | URL) => {

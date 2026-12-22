@@ -253,19 +253,32 @@ export class AuditService {
 		appId: string,
 		language?: string,
 	): Promise<{
+		/** Market of the audit the proposals come from. */
+		country: string | null;
 		language: string | null;
 		source: "draft" | "remote" | null;
 		status: "ready" | "no-audit";
 		suggestions: Suggestion[];
 	}> {
-		const [row] = await db
+		const audits = await db
 			.select()
 			.from(appAudits)
-			.where(and(eq(appAudits.appId, appId), eq(appAudits.status, "ready")))
-			.limit(1);
+			.where(and(eq(appAudits.appId, appId), eq(appAudits.status, "ready")));
+		// Keywords belong to one market: take the audit that speaks the wanted
+		// language, else the one of the home market.
+		const home = await AuditService.resolveCountry(appId);
+		const base = (code?: string) => code?.split("-")[0];
+		const row =
+			audits.find((a) => language && a.report?.language === language) ??
+			audits.find(
+				(a) => language && base(a.report?.language) === base(language),
+			) ??
+			audits.find((a) => a.country === home) ??
+			audits[0];
 		const report = row?.report ?? null;
 		if (!report) {
 			return {
+				country: null,
 				language: null,
 				source: null,
 				status: "no-audit",
@@ -289,6 +302,7 @@ export class AuditService {
 			null;
 		if (!listing) {
 			return {
+				country: row.country,
 				language: wanted,
 				source: null,
 				status: "ready",
@@ -311,6 +325,7 @@ export class AuditService {
 			report.store.issues,
 		);
 		return {
+			country: row.country,
 			language: wanted,
 			source: listing.source === "draft" ? "draft" : "remote",
 			status: "ready",
