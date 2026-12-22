@@ -277,6 +277,18 @@ Every rank snapshot remembers which store listing was live when it was measured,
 - **API**: `GET /apps/:id/tracking/by-version?country=` (MCP `tracking_get_by_version`): versions newest first (`key` = version string or `unknown`, release date, measured period, measurements, newest listing text, `changedFields` vs the previous version - only fields known on both sides, `inferred`), per keyword cells by version key (`last`, `best`, `measurements`, `ranked`, `delta` = previous version's last minus this last, positive = up). `GET /tracking/history` snapshots carry `version`.
 - **Tests**: `configureRankLookup({ versions })` injects a `StoreVersionSource`; under `NODE_ENV=test` the default is `NO_STORE_VERSIONS` (no store calls, no throttle slot).
 
+## iPhone Duo screenshots (App Asset Library, 0.31.0)
+
+Apple documents Duo screenshots only in the App Asset Library (App Store Connect API 4.6): an image is uploaded once into the app's library, a placement puts it on one language of one version. `src/providers/app-store/asset-library.ts` is the only client of it; every other device still uses `appScreenshotSets`.
+
+- **`APP_IPHONE_DUO` is our name**, not a value of Apple's `ScreenshotDisplayType`. Never send it to `appScreenshotSets`. Both displays share one placement group, so also one order and one limit (10 today, read from Apple's reference data together with the group id).
+- **Ids carry a prefix**: `duo-<placementId>` for a screenshot, `duo-set-<localizationId>` for the set. Delete, reorder and delete-all route on it, so the request contract did not change.
+- The commit sends `uploaded: true` without a checksum (library images have no `sourceFileChecksum`). An upload is all or nothing: every file is in the library before the first one is placed, and a failure puts the listing back.
+- Deleting removes the placement. The image stays in the library, because another language, a product page or the live version may use it.
+- `GET .../versions/:versionId/screenshots` adds `unavailableDisplayTypes`: types the store did not answer for. A failed Duo lookup must never hide the other screenshots or read as "none uploaded".
+- `REQUIRED_SIZES` for iPhones is Apple's live list (`GET /v1/appAssetLibraryRefData`, checked 2026-12-22). The first size of a type is the default target, the crop's aspect ratio decides between the outer and the inner display. The panel mirrors the table in two files (see its CLAUDE.md).
+- Tests: `src/test/fake-app-store-connect.ts` is an in-memory App Store Connect with both models. Not covered: a real upload to Apple.
+
 ## Alternative Stores (MULTI_STORE)
 
 Six Android stores behind the `MULTI_STORE` feature flag, each with a real provider under `src/providers/<store>/`. All extend `AlternativeStoreProvider` (`src/providers/alternative/base.ts`), which raises a typed 400 for every capability a store's API cannot do — **never a silent no-op**. A provider overrides only what it truly implements, so `src/config/store-capabilities.ts` stays honest (`wired` vs `consoleOnly`).

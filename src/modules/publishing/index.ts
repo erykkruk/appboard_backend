@@ -343,7 +343,8 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		},
 		{
 			detail: {
-				description: "Get iPhone screenshots for a specific App Store version",
+				description:
+					"Get iPhone and iPhone Duo screenshots for a specific App Store version",
 				tags: ["Publishing"],
 			},
 			params: t.Object({
