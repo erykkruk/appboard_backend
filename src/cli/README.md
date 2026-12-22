@@ -137,6 +137,7 @@ The accepted dimensions per display type are defined by the API (`REQUIRED_SIZES
 | `APP_IPHONE_61`     | iPhone 6.1"         | 828×1792, 1284×2778                       |
 | `APP_IPHONE_65`     | iPhone 6.5"         | 1242×2688, 1284×2778                      |
 | `APP_IPHONE_67`     | iPhone 6.7"         | 1290×2796                                 |
+| `APP_IPHONE_DUO`    | iPhone Duo          | 1398×2034 (outer), 2007×2853 (inner)      |
 | `APP_IPAD_PRO_129`  | iPad Pro 12.9"      | 2064×2752, 2048×2732                      |
 
 **Google (Google Play)**

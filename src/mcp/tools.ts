@@ -429,7 +429,11 @@ export const tools: RegisteredTool[] = [
 			displayType: z
 				.string()
 				.min(1)
-				.describe("Display type, e.g. APP_IPHONE_67"),
+				.describe(
+					"Display type, e.g. APP_IPHONE_67, APP_IPHONE_DUO (outer and " +
+						"inner display) or APP_IPAD_PRO_129; Google Play: phone, " +
+						"sevenInch, tenInch",
+				),
 			fileBase64: z
 				.string()
 				.min(1)

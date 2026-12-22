@@ -21,7 +21,12 @@ export interface PlatformCapabilities {
 const IOS_CAPABILITIES: PlatformCapabilities = {
 	ageRating: { supported: true },
 	assets: {
-		screenshotDevices: ['iPhone 6.7"', 'iPhone 6.5"', 'iPad Pro 12.9"'],
+		screenshotDevices: [
+			'iPhone 6.7"',
+			'iPhone 6.5"',
+			"iPhone Duo",
+			'iPad Pro 12.9"',
+		],
 		types: ["screenshot", "preview"],
 	},
 	categories: { supported: true },

@@ -32,6 +32,14 @@ import type {
 } from "@/providers/store-provider";
 import { createLogger } from "@/utils/logger";
 import { uploadAndCommitAsset } from "./asc-upload";
+import {
+	addDuoScreenshots,
+	type DuoScreenshot,
+	IPHONE_DUO_DISPLAY_TYPE,
+	isDuoScreenshotId,
+	listDuoScreenshots,
+	removeDuoScreenshot,
+} from "./asset-library";
 import { createAppStoreClient } from "./client";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
 
@@ -82,6 +90,7 @@ const SCREENSHOT_DISPLAY_TYPE_TO_DEVICE: Record<string, string> = {
 	APP_IPHONE_61: "iPhone6.1",
 	APP_IPHONE_65: "iPhone6.5",
 	APP_IPHONE_67: "iPhone6.7",
+	APP_IPHONE_DUO: "iPhoneDuo",
 	APP_WATCH_SERIES_3: "watchSeries3",
 	APP_WATCH_SERIES_4: "watchSeries4",
 	APP_WATCH_SERIES_7: "watchSeries7",
@@ -92,6 +101,18 @@ const DEVICE_TO_SCREENSHOT_DISPLAY_TYPE: Record<string, string> =
 	Object.fromEntries(
 		Object.entries(SCREENSHOT_DISPLAY_TYPE_TO_DEVICE).map(([k, v]) => [v, k]),
 	);
+
+function toDuoAsset(screenshot: DuoScreenshot): AssetData {
+	return {
+		assetType: "screenshot",
+		deviceType: SCREENSHOT_DISPLAY_TYPE_TO_DEVICE[IPHONE_DUO_DISPLAY_TYPE],
+		externalId: screenshot.id,
+		fileSize: screenshot.fileSize ?? undefined,
+		height: screenshot.height ?? undefined,
+		url: screenshot.url,
+		width: screenshot.width ?? undefined,
+	};
+}
 
 // Maps internal question keys to ASC API attribute names (string enum values)
 const APPLE_QUESTION_TO_ASC_ATTRIBUTE: Record<string, string> = {
@@ -814,7 +835,8 @@ export class AppStoreProvider implements StoreProvider {
 		if (this.isMock) return getMockAssets(appId, language);
 
 		try {
-			const { readAll } = await createAppStoreClient(this.credentials);
+			const client = await createAppStoreClient(this.credentials);
+			const { readAll } = client;
 
 			const { data } = await readAll(`apps/${appId}/appStoreVersions`);
 			const versions = iosListingVersions((data ?? []) as ApiResource[]);
@@ -873,6 +895,15 @@ export class AppStoreProvider implements StoreProvider {
 						width: (imageAsset?.width as number) ?? undefined,
 					});
 				}
+			}
+
+			try {
+				for (const duo of await listDuoScreenshots(client, targetLoc.id)) {
+					assets.push(toDuoAsset(duo));
+				}
+			} catch (err) {
+				// Duo comes from another Apple API: the other devices still sync.
+				log.warn({ appId, err, language }, "Could not read iPhone Duo assets");
 			}
 
 			log.info(
@@ -939,6 +970,28 @@ export class AppStoreProvider implements StoreProvider {
 				);
 			}
 
+			const fileName = metadata.fileName ?? "screenshot.png";
+
+			if (displayType === IPHONE_DUO_DISPLAY_TYPE) {
+				const [duoId] = await addDuoScreenshots(client, {
+					appleAppId: appId,
+					files: [{ buffer: file, fileName }],
+					localizationId: targetLoc.id,
+				});
+				const placed = await listDuoScreenshots(client, targetLoc.id);
+				const duo = placed.find((screenshot) => screenshot.id === duoId);
+				if (!duo) {
+					throw new Error(
+						`iPhone Duo screenshot ${duoId} was placed but App Store Connect does not list it`,
+					);
+				}
+				log.info(
+					{ appId, language, screenshotId: duoId },
+					"iPhone Duo screenshot uploaded to App Store Connect",
+				);
+				return toDuoAsset(duo);
+			}
+
 			// Find or create the screenshot set for this device type
 			const { data: screenshotSets } = await readAll(
 				`appStoreVersionLocalizations/${targetLoc.id}/appScreenshotSets`,
@@ -958,7 +1011,6 @@ export class AppStoreProvider implements StoreProvider {
 			}
 
 			// Reserve a screenshot slot
-			const fileName = metadata.fileName ?? "screenshot.png";
 			const reservation = await create({
 				attributes: { fileName, fileSize: file.length },
 				relationships: {
@@ -1007,8 +1059,12 @@ export class AppStoreProvider implements StoreProvider {
 		}
 
 		try {
-			const { remove } = await createAppStoreClient(this.credentials);
-			await remove({ id: assetId, type: "appScreenshots" });
+			const client = await createAppStoreClient(this.credentials);
+			if (isDuoScreenshotId(assetId)) {
+				await removeDuoScreenshot(client, assetId);
+			} else {
+				await client.remove({ id: assetId, type: "appScreenshots" });
+			}
 			log.info({ appId, assetId }, "Deleted screenshot from App Store Connect");
 		} catch (err) {
 			log.error(

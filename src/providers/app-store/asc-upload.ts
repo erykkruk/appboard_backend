@@ -25,6 +25,16 @@ interface DeliveryState {
 	state?: string;
 }
 
+/** What one read of an uploaded asset says about Apple's processing. */
+export type DeliveryOutcome =
+	| { state: "complete" }
+	| { state: "pending" }
+	| { errors: unknown; state: "rejected" };
+
+type ReadDeliveryOutcome = (
+	attributes: Record<string, unknown> | undefined,
+) => DeliveryOutcome;
+
 interface UploadOperation {
 	length: number;
 	method: string;
@@ -63,26 +73,10 @@ export async function uploadAndCommitAsset(
 	label = "asset",
 	pollOptions: UploadPollOptions = {},
 ): Promise<{ sourceFileChecksum: string }> {
-	const operations = reservation.attributes?.uploadOperations as
-		| UploadOperation[]
-		| undefined;
-
-	if (!operations?.length) {
-		throw new Error(
-			`${label} reservation ${reservation.type}/${reservation.id} has no uploadOperations`,
-		);
-	}
-
 	const sourceFileChecksum = md5(buffer);
 
 	try {
-		for (const [index, operation] of operations.entries()) {
-			await uploadPart(
-				operation,
-				buffer,
-				`${label} part ${index + 1}/${operations.length}`,
-			);
-		}
+		await uploadReservedParts(reservation, buffer, label);
 
 		await client.update(reservation, {
 			attributes: { sourceFileChecksum, uploaded: true },
@@ -101,6 +95,43 @@ export function md5(buffer: Buffer): string {
 	return createHash("md5").update(buffer).digest("hex");
 }
 
+/** Sends the bytes of a reservation to its pre-signed URLs, without committing. */
+export async function uploadReservedParts(
+	reservation: ApiResourceWithLinks,
+	buffer: Buffer,
+	label: string,
+): Promise<void> {
+	const operations = reservation.attributes?.uploadOperations as
+		| UploadOperation[]
+		| undefined;
+
+	if (!operations?.length) {
+		throw new Error(
+			`${label} reservation ${reservation.type}/${reservation.id} has no uploadOperations`,
+		);
+	}
+
+	for (const [index, operation] of operations.entries()) {
+		await uploadPart(
+			operation,
+			buffer,
+			`${label} part ${index + 1}/${operations.length}`,
+		);
+	}
+}
+
+/** Screenshots, previews and review attachments report `assetDeliveryState`. */
+function readAssetDelivery(
+	attributes: Record<string, unknown> | undefined,
+): DeliveryOutcome {
+	const delivery = attributes?.assetDeliveryState as DeliveryState | undefined;
+	if (delivery?.state === "COMPLETE") return { state: "complete" };
+	if (delivery?.state === "FAILED") {
+		return { errors: delivery.errors, state: "rejected" };
+	}
+	return { state: "pending" };
+}
+
 /**
  * Waits for Apple to finish processing the delivered bytes.
  *
@@ -110,14 +141,15 @@ export function md5(buffer: Buffer): string {
  * that is still processing. So a timeout is a warning, not an error: the bytes
  * are committed and Apple will finish on its own.
  */
-async function waitForDelivery(
+export async function waitForDelivery(
 	client: ApiClient,
 	reservation: ApiResourceWithLinks,
 	label: string,
 	{
 		intervalMs = DELIVERY_POLL_INTERVAL_MS,
 		maxAttempts = DELIVERY_POLL_MAX_ATTEMPTS,
-	}: UploadPollOptions,
+	}: UploadPollOptions = {},
+	readOutcome: ReadDeliveryOutcome = readAssetDelivery,
 ): Promise<void> {
 	const selfUrl =
 		reservation.links?.self ?? `${reservation.type}/${reservation.id}`;
@@ -125,21 +157,18 @@ async function waitForDelivery(
 	let readFailures = 0;
 
 	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-		let state: string | undefined;
-
 		try {
 			const asset = (await client.fetchJson(selfUrl)) as
-				| { attributes?: { assetDeliveryState?: DeliveryState } }
+				| { attributes?: Record<string, unknown> }
 				| undefined;
-			const delivery = asset?.attributes?.assetDeliveryState;
-			state = delivery?.state;
+			const outcome = readOutcome(asset?.attributes);
 
-			if (state === "COMPLETE") return;
+			if (outcome.state === "complete") return;
 
-			if (state === "FAILED") {
+			if (outcome.state === "rejected") {
 				await discardReservation(client, reservation, label);
 				throw new Error(
-					`${label} was rejected by Apple: ${JSON.stringify(delivery?.errors ?? [])}`,
+					`${label} was rejected by Apple: ${JSON.stringify(outcome.errors ?? [])}`,
 				);
 			}
 
@@ -215,9 +244,9 @@ async function uploadPart(
 	}
 }
 
-async function discardReservation(
+export async function discardReservation(
 	client: ApiClient,
-	reservation: ApiResourceWithLinks,
+	reservation: { id: string; type: string },
 	label: string,
 ): Promise<void> {
 	try {
