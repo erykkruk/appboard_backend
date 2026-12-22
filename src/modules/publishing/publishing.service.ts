@@ -74,8 +74,10 @@ function suggestNextVersion(versionString: string): string {
 	return parts.join(".");
 }
 
+// The first size of a type is the default crop and split target.
 const REQUIRED_SIZES: Record<string, [number, number][]> = {
-	// iOS devices
+	// iOS devices. The iPhone rows are Apple's live list
+	// (`GET /v1/appAssetLibraryRefData`, checked 2026-12-22).
 	APP_IPAD_PRO_129: [
 		[2064, 2752],
 		[2752, 2064],
@@ -83,14 +85,16 @@ const REQUIRED_SIZES: Record<string, [number, number][]> = {
 		[2732, 2048],
 	],
 	APP_IPHONE_35: [
-		[640, 1136],
-		[1136, 640],
-		[640, 1096],
-		[1136, 600],
+		[640, 960],
+		[960, 640],
+		[640, 920],
+		[960, 600],
 	],
 	APP_IPHONE_40: [
 		[640, 1136],
 		[1136, 640],
+		[640, 1096],
+		[1136, 600],
 	],
 	APP_IPHONE_47: [
 		[750, 1334],
@@ -103,12 +107,16 @@ const REQUIRED_SIZES: Record<string, [number, number][]> = {
 	APP_IPHONE_58: [
 		[1125, 2436],
 		[2436, 1125],
+		[1170, 2532],
+		[2532, 1170],
+		[1080, 2340],
+		[2340, 1080],
 	],
 	APP_IPHONE_61: [
-		[828, 1792],
-		[1792, 828],
-		[1284, 2778],
-		[2778, 1284],
+		[1206, 2622],
+		[2622, 1206],
+		[1179, 2556],
+		[2556, 1179],
 	],
 	APP_IPHONE_65: [
 		[1242, 2688],
@@ -119,6 +127,10 @@ const REQUIRED_SIZES: Record<string, [number, number][]> = {
 	APP_IPHONE_67: [
 		[1290, 2796],
 		[2796, 1290],
+		[1320, 2868],
+		[2868, 1320],
+		[1260, 2736],
+		[2736, 1260],
 	],
 	// Outer display first, then the inner one. The store keeps both in one group.
 	APP_IPHONE_DUO: [

@@ -40,7 +40,80 @@ afterAll(async () => {
 	await cleanupStores(seededStoreIds);
 });
 
+/**
+ * Every size App Store Connect takes for each iPhone slot, sorted, from `GET /v1/appAssetLibraryRefData` on 2026-12-22.
+ */
+const APPLE_IPHONE_SIZES: Record<string, [number, number][]> = {
+	APP_IPHONE_35: [
+		[640, 920],
+		[640, 960],
+		[960, 600],
+		[960, 640],
+	],
+	APP_IPHONE_40: [
+		[640, 1096],
+		[640, 1136],
+		[1136, 600],
+		[1136, 640],
+	],
+	APP_IPHONE_47: [
+		[750, 1334],
+		[1334, 750],
+	],
+	APP_IPHONE_55: [
+		[1242, 2208],
+		[2208, 1242],
+	],
+	APP_IPHONE_58: [
+		[1080, 2340],
+		[1125, 2436],
+		[1170, 2532],
+		[2340, 1080],
+		[2436, 1125],
+		[2532, 1170],
+	],
+	APP_IPHONE_61: [
+		[1179, 2556],
+		[1206, 2622],
+		[2556, 1179],
+		[2622, 1206],
+	],
+	APP_IPHONE_65: [
+		[1242, 2688],
+		[1284, 2778],
+		[2688, 1242],
+		[2778, 1284],
+	],
+	APP_IPHONE_67: [
+		[1260, 2736],
+		[1290, 2796],
+		[1320, 2868],
+		[2736, 1260],
+		[2796, 1290],
+		[2868, 1320],
+	],
+	APP_IPHONE_DUO: [
+		[1398, 2034],
+		[2007, 2853],
+		[2034, 1398],
+		[2853, 2007],
+	],
+};
+
 describe("PublishingService.validateScreenshotFile", () => {
+	test.each(
+		Object.entries(APPLE_IPHONE_SIZES),
+	)("%s accepts exactly the sizes App Store Connect accepts", async (displayType, sizes) => {
+		const file = createFileFromBuffer(await createTestImage(10, 20));
+
+		const { supportedDimensions } =
+			await PublishingService.validateScreenshotFile(displayType, file);
+
+		expect(
+			supportedDimensions.toSorted((a, b) => a[0] - b[0] || a[1] - b[1]),
+		).toEqual(sizes);
+	});
+
 	test("Apple display type: correct-size buffer is valid", async () => {
 		// APP_IPHONE_67 portrait preset: 1290x2796
 		const buffer = await createTestImage(1290, 2796);
