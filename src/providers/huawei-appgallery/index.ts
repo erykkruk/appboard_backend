@@ -109,7 +109,7 @@ export class HuaweiAppGalleryProvider extends AlternativeStoreProvider {
 			language: language.lang,
 			shortDesc: language.briefInfo ?? "",
 			title: language.appName ?? "",
-			whatsNew: language.newFeatures,
+			whatsNew: language.newFeatures ?? "",
 		}));
 	}
 

@@ -1202,7 +1202,7 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		]);
 	});
 
-	it("takes back a field the store was read for and did not have", async () => {
+	it("does not take back a field that a link import could not read", async () => {
 		await db.insert(listings).values({
 			appId,
 			language: "en-US",
@@ -1210,22 +1210,14 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 			syncedAt: new Date(),
 			title: "Old title",
 		});
-		await ListingsService.updateDraft(appId, "en-US", {
-			privacyUrl: "https://example.com/privacy",
-		});
+		await ListingsService.updateDraft(appId, "en-US", { keywords: "new" });
 		await ListingsService.publish(appId);
 		const [entry] = await history();
 
-		await HistoryService.rollback(appId, entry.id);
-		asc.updates.length = 0;
-		await ListingsService.publish(appId);
-
-		expect(asc.updates).toEqual([
-			{
-				attributes: { privacyPolicyUrl: "" },
-				id: `${EDITABLE_INFO}-en-US`,
-			},
-		]);
+		expect(entry.oldValue).toBeNull();
+		await expect(
+			HistoryService.rollback(appId, entry.id),
+		).rejects.toMatchObject({ response: { code: "BAD_REQUEST" } });
 	});
 
 	it("publishes a new language although a sync read it in the meantime", async () => {
