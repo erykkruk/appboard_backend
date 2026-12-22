@@ -1202,6 +1202,44 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		]);
 	});
 
+	it("takes back a field the store was read for and did not have", async () => {
+		await db.insert(listings).values({
+			appId,
+			language: "en-US",
+			source: "remote",
+			syncedAt: new Date(),
+			title: "Old title",
+		});
+		await ListingsService.updateDraft(appId, "en-US", {
+			privacyUrl: "https://example.com/privacy",
+		});
+		await ListingsService.publish(appId);
+		const [entry] = await history();
+
+		await HistoryService.rollback(appId, entry.id);
+		asc.updates.length = 0;
+		await ListingsService.publish(appId);
+
+		expect(asc.updates).toEqual([
+			{
+				attributes: { privacyPolicyUrl: "" },
+				id: `${EDITABLE_INFO}-en-US`,
+			},
+		]);
+	});
+
+	it("publishes a new language although a sync read it in the meantime", async () => {
+		await ListingsService.updateDraft(appId, "pl", { shortDesc: "Nowy" });
+		asc.onUpdate = async () => {
+			await ListingsService.syncFromStore(appId);
+		};
+
+		expect(await ListingsService.publish(appId)).toEqual({ published: 1 });
+
+		expect((await listing("pl", "remote")).shortDesc).toBe("Nowy");
+		expect((await listing("pl", "draft")).isDirty).toBe(false);
+	});
+
 	it("fills a draft that is older than the first sync with the store text", async () => {
 		await ListingsService.updateDraft(appId, "en-US", {});
 		await ListingsService.updateDraft(appId, "en-US", { keywords: "mine" });

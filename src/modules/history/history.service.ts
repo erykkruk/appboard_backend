@@ -36,12 +36,12 @@ export class HistoryService {
 
 		if (!entry) buildError("notFound", { info: "History entry not found" });
 
-		// Null means that AppBoard had never read the text this change replaced.
-		// Sending an empty one instead would remove it from the store.
+		// Null means that the text this change replaced is not known. Sending an
+		// empty one instead would remove it from the store.
 		const { store } = await ListingsService.getAppWithStore(appId);
 		if (entry.oldValue === null && store.connectionMode === "api") {
 			buildError("badRequest", {
-				info: "AppBoard did not know the text the store had before this change, so it cannot bring it back",
+				info: "The text the store had before this change was not recorded, so it cannot be brought back",
 			});
 		}
 

@@ -252,7 +252,7 @@ export class GooglePlayProvider implements StoreProvider {
 				language: listing.language ?? "en-US",
 				shortDesc: listing.shortDescription ?? "",
 				title: listing.title ?? "",
-				videoUrl: listing.video ?? undefined,
+				videoUrl: listing.video ?? "",
 			}));
 
 			log.info(
