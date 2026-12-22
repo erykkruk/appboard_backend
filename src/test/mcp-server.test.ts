@@ -443,6 +443,7 @@ describe("MCP server", () => {
 		);
 		expect(details.first).toContain('"difficulty":92');
 		expect(details.first).not.toContain("competitors");
+		expect(details.first).toContain('"tracked":["travel"]');
 	});
 
 	it("does not pass a refused keyword search off as an easy keyword", async () => {
@@ -551,7 +552,8 @@ describe("MCP server", () => {
 		expect(clean.alsoPending).toEqual(["fullDesc"]);
 	});
 
-	it("gives back every unpublished text a translation replaces", async () => {
+	it("says what a translation replaced, started from and brings along", async () => {
+		const long = "x".repeat(8000);
 		let translated = false;
 		const { first } = await callTool(
 			"listings_translate_from",
@@ -559,28 +561,117 @@ describe("MCP server", () => {
 			(path) => {
 				if (path.startsWith("POST")) {
 					translated = true;
-					return { body: { results: { "de-DE": {}, pl: {} }, translated: 2 } };
+					return {
+						body: {
+							results: { "de-DE": {}, fr: {}, it: {}, pl: {} },
+							translated: 4,
+						},
+					};
 				}
 				if (!path.endsWith("/listings")) {
 					return { body: { app: { platform: "ios" } } };
 				}
-				const draft = (language: string, title: string, isDirty: boolean) => ({
-					isDirty,
+				const target = (language: string, texts: object, isDirty: boolean) => ({
+					...texts,
+					...(translated && { fullDesc: `AI ${language}` }),
+					isDirty: translated || isDirty,
 					language,
 					source: "draft",
-					title: translated ? `AI ${language}` : title,
-					updatedAt: String(translated),
+				});
+				const store = (language: string, texts: object) => ({
+					...texts,
+					language,
+					source: "remote",
 				});
 				return {
 					body: {
-						listings: [draft("pl", "Moje", true), draft("de-DE", "Alt", false)],
+						listings: [
+							store("en-US", { fullDesc: "Now", title: "Trips" }),
+							{
+								...store("en-US", { fullDesc: "Before", title: "Trips" }),
+								isDirty: false,
+								source: "draft",
+							},
+							target("pl", { fullDesc: "Moje" }, true),
+							store("de-DE", { fullDesc: "Alt", whatsNew: "2.5" }),
+							target("de-DE", { fullDesc: "Alt", whatsNew: "2.4" }, false),
+							target("fr", { fullDesc: long }, true),
+							target("it", { fullDesc: long }, true),
+						],
 					},
 				};
 			},
 		);
-		expect(JSON.parse(first).replacedDrafts).toEqual([
-			{ language: "pl", title: "Moje" },
+		expect(JSON.parse(first)).toMatchObject({
+			alsoPending: [{ fields: ["whatsNew"], language: "de-DE" }],
+			olderSource: ["fullDesc"],
+			replacedDrafts: [
+				{ fullDesc: "Moje", language: "pl" },
+				{ fullDesc: long, language: "fr" },
+				// The answer has room for some long texts, not for every language.
+				{ language: "it", notShown: ["fullDesc"] },
+			],
+		});
+	});
+
+	it("shows an earlier draft once the store text has changed", async () => {
+		const list = async (input: object) => {
+			const row = (language: string, source: string, title: string) => ({
+				isDirty: false,
+				language,
+				source,
+				title,
+			});
+			const { first } = await callTool(
+				"listings_list",
+				{ appId: APP_ID, ...input },
+				() => ({
+					body: {
+						listings: [
+							row("en-US", "remote", "Now"),
+							row("en-US", "draft", "Before"),
+							row("pl", "remote", "Same"),
+							row("pl", "draft", "Same"),
+						],
+					},
+				}),
+			);
+			const { listings } = JSON.parse(first) as {
+				listings: { language: string; olderThanStore?: string[] }[];
+			};
+			return listings;
+		};
+		const rows = await list({});
+		expect(rows.map((row) => row.language)).toEqual(["en-US", "en-US", "pl"]);
+		expect(rows.map((row) => row.olderThanStore)).toEqual([
+			undefined,
+			["title"],
+			undefined,
 		]);
+		// The language counts with details too.
+		expect(await list({ details: true, language: "pl" })).toHaveLength(2);
+	});
+
+	it("says that a language without any text left is gone", async () => {
+		const save = async (listing: object) => {
+			const { first } = await callTool(
+				"listings_update_draft",
+				{ appId: APP_ID, language: "de", title: "" },
+				(path) => {
+					if (path.startsWith("PUT")) return { body: { listing } };
+					return path.endsWith("/listings")
+						? { body: { listings: [] } }
+						: {
+								body: {
+									app: { platform: "ios", store: { type: "app_store" } },
+								},
+							};
+				},
+			);
+			return JSON.parse(first).status as string;
+		};
+		expect(await save({ fullDesc: null, title: "" })).toContain("Removed");
+		expect(await save({ fullDesc: "Text", title: "" })).toContain("Saved");
 	});
 
 	it("filters reviews by day and by stars", async () => {

@@ -39,7 +39,7 @@ Status wszystkich zgłoszeń marketplace/template (stan: 2026-07-10).
 ## Bez PR-a (konfiguracja w naszym repo)
 
 - **Render** — Blueprint `render.yaml` w rootcie backendu + sekcja Deploy w README
-  (`BETTER_AUTH_URL`/`ALLOWED_ORIGINS` są `sync:false` — ustawić po deployu na URL panelu)
+  (`BETTER_AUTH_URL`/`ALLOWED_ORIGINS`/`PANEL_URL` są `sync:false` — ustawić po deployu na URL panelu)
 - **Docker Compose (self-host)** — `compose.selfhost.yaml` + `.env.selfhost.example`
 
 ## Do zrobienia ręcznie (wymagają konta właściciela)

@@ -29,7 +29,7 @@ export const INSTRUCTIONS = [
 	"3. audit_get: what is wrong with the listing. audit_get_suggestions: ready proposals.",
 	"4. Keywords: tracking_get_board for ranks in one country, tracking_suggest_keywords for ideas, research_keyword_scores to compare them, tracking_add_keywords to watch them.",
 	"5. listings_list with a language to read the texts, listings_update_draft to save better ones. Shorten what comes back as too long.",
-	"6. changes_get: read what waits for publishing, then give the user the link.",
+	"6. changes_get: read what waits for publishing, then give the user the link. Finish all texts first: what you save while they read goes out with their publish.",
 	"",
 	"Listing fields:",
 	"- App Store: title = app name, shortDesc = subtitle, keywords = hidden keyword field, promoText, fullDesc = description, whatsNew. Search reads title, subtitle and keywords, so use each word once across the three.",

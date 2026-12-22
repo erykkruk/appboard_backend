@@ -278,6 +278,14 @@ const LISTING_TEXTS = [
 	"fullDesc",
 	"whatsNew",
 ] as const;
+/** Everything a publish takes from a draft. */
+const PUBLISHED_FIELDS = [
+	...LISTING_TEXTS,
+	"marketingUrl",
+	"privacyUrl",
+	"supportUrl",
+	"videoUrl",
+] as const;
 /** Saved with a draft, but nothing a person publishes. */
 const TRANSLATION_SETTINGS = [
 	"doNotTranslateFields",
@@ -332,6 +340,8 @@ function appSummary(app: AppRow) {
 	});
 }
 
+/** Room for replaced texts in one answer: a translation replaces every language. */
+const REPLACED_LIMIT = 15_000;
 const REPLACED_NOTE =
 	"These unpublished texts were waiting and are now replaced. AppBoard keeps no copy: show them to the user, unless they are your own.";
 
@@ -363,28 +373,37 @@ function replacedDraft(
 }
 
 /**
- * An older text that goes out with the draft although nobody asked for it: a
- * published draft is not brought up to date when the store text changes later,
- * and saving one field makes the whole draft pending.
+ * Fields of a published draft that differ from the store by now: a sync brings
+ * only the store text up to date. Saving one field makes the whole draft
+ * pending, and a translation starts from it.
  */
-function olderTexts(
+function olderFields(
 	draft: ListingTexts | undefined,
 	live: ListingTexts | undefined,
-	saved: string[],
+	saved: string[] = [],
 ) {
-	if (!draft || !live || draft.isDirty) return {};
-	const alsoPending = LISTING_TEXTS.filter(
+	if (!draft || !live || draft.isDirty) return [];
+	return PUBLISHED_FIELDS.filter(
 		(field) =>
 			!saved.includes(field) &&
 			typeof draft[field] === "string" &&
 			draft[field] !== (live[field] ?? ""),
 	);
-	if (alsoPending.length === 0) return {};
-	return {
-		alsoPending,
-		alsoPendingNote:
-			"An older draft of these fields differs from the store text and is now pending as well. Read changes_get and save the store text again where the older one is not wanted.",
-	};
+}
+
+const ALSO_PENDING_NOTE =
+	"An older draft of these fields differs from the store text and is now pending as well. Read changes_get and save the store text again where the older one is not wanted.";
+
+/** Older texts that go out with a draft although nobody asked for them. */
+function olderTexts(
+	draft: ListingTexts | undefined,
+	live: ListingTexts | undefined,
+	saved: string[],
+) {
+	const alsoPending = olderFields(draft, live, saved);
+	return alsoPending.length > 0
+		? { alsoPending, alsoPendingNote: ALSO_PENDING_NOTE }
+		: {};
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -645,7 +664,8 @@ export const tools: RegisteredTool[] = [
 			"and appRank (null = not in the top 200). `recommended: true` marks " +
 			"the ones worth putting into the texts. A first audit takes about a " +
 			"minute: while status is measuring, wait 20 seconds and call again " +
-			"without refresh. A stored report comes back at once. In a country " +
+			"without refresh. A stored report comes back at once. Audit one " +
+			"country, wait until it is ready, then the next. In a country " +
 			"where the app has no tracked keywords, an audit also starts tracking " +
 			"the best ones (tracked: true) and switches the daily rank checks on: " +
 			"tell the user.",
@@ -668,21 +688,24 @@ export const tools: RegisteredTool[] = [
 						}
 					: state;
 			}
+			// Asked now: the audit starts tracking after it wrote its report.
+			const tracking = await api.tracking.get();
+			const trackedNow =
+				tracking.data?.keywords
+					.filter((row) => row.country === report.country)
+					.map((row) => row.keyword) ?? report.tracked;
 			if (input.details) {
 				// The rivals behind each keyword are 100,000 characters of their own.
 				const keywords = report.keywords.map(
 					({ competitors: _rivals, ...score }) => score,
 				);
-				return { ...state, report: { ...report, keywords } };
+				return {
+					...state,
+					report: { ...report, keywords, tracked: trackedNow },
+				};
 			}
 			const allowed = new Set(report.recommendable);
-			// Asked now: the audit starts tracking after it wrote its report.
-			const tracking = await api.tracking.get();
-			const tracked = new Set(
-				tracking.data?.keywords
-					.filter((row) => row.country === report.country)
-					.map((row) => row.keyword) ?? report.tracked,
-			);
+			const tracked = new Set(trackedNow);
 			return {
 				...state,
 				ai: report.ai
@@ -792,7 +815,9 @@ export const tools: RegisteredTool[] = [
 			"title, short text and keywords, and only the length of the long " +
 			"texts. With a language: its complete texts. source remote = the text " +
 			"the store has (on the App Store also in a version that is not out " +
-			"yet), draft = saved in AppBoard and not published. For an App Store " +
+			"yet), draft = saved in AppBoard and not published. olderThanStore = " +
+			"fields of an earlier draft that the store has changed since: they go " +
+			"out again when you save this language. For an App Store " +
 			"app added from a link the subtitle and the keyword field cannot be " +
 			"read: missing means unknown there.",
 		effect: "read",
@@ -801,20 +826,38 @@ export const tools: RegisteredTool[] = [
 				.apps({ appId: input.appId })
 				.listings.get()
 				.then(unwrap);
-			if (input.details) return { listings };
+			if (input.details) {
+				return {
+					listings: listings.filter(
+						(row) => !input.language || row.language === input.language,
+					),
+				};
+			}
 			const languages = [
 				...new Set(listings.map((row) => row.language)),
 			].sort();
-			// A clean draft is a copy of the live texts.
+			const older = (row: (typeof listings)[number]) =>
+				row.source === "draft"
+					? olderFields(
+							row,
+							listings.find(
+								(l) => l.language === row.language && l.source === "remote",
+							),
+						)
+					: [];
 			const live = new Set(
 				listings
 					.filter((row) => row.source === "remote")
 					.map((row) => row.language),
 			);
+			// A published draft is a copy of the store texts, unless those changed.
 			const rows = listings.filter(
 				(row) =>
 					(!input.language || row.language === input.language) &&
-					(row.source === "remote" || row.isDirty || !live.has(row.language)),
+					(row.source === "remote" ||
+						row.isDirty ||
+						!live.has(row.language) ||
+						older(row).length > 0),
 			);
 			return {
 				languages,
@@ -824,7 +867,12 @@ export const tools: RegisteredTool[] = [
 						shortDesc: row.shortDesc,
 						title: row.title,
 					};
-					const id = { language: row.language, source: row.source };
+					const olderThanStore = older(row);
+					const id = {
+						language: row.language,
+						source: row.source,
+						...(olderThanStore.length > 0 && { olderThanStore }),
+					};
 					if (!input.language) {
 						return {
 							...id,
@@ -898,7 +946,10 @@ export const tools: RegisteredTool[] = [
 						: "Nothing saved. Send at least one text, e.g. title.",
 				);
 			}
-			await api.listings({ language }).put(saved).then(unwrap);
+			const { listing } = await api
+				.listings({ language })
+				.put(saved)
+				.then(unwrap);
 
 			const row = (source: string) =>
 				listings.find((l) => l.language === language && l.source === source);
@@ -907,6 +958,14 @@ export const tools: RegisteredTool[] = [
 			const languages = [
 				...new Set(listings.map((row) => row.language)),
 			].sort();
+			if (!live && PUBLISHED_FIELDS.every((field) => !listing[field])) {
+				return {
+					language,
+					status:
+						"Removed. The store does not have this language and no text of it is left in AppBoard.",
+					...replacedDraft(draft, live, saved),
+				};
+			}
 			const tooLong = tooLongFields(app.platform, saved);
 			return {
 				language,
@@ -933,7 +992,7 @@ export const tools: RegisteredTool[] = [
 					notSavedNote: "This store has no place for these fields.",
 				}),
 				...(!languages.includes(language) && {
-					newLanguage: `The app had no ${language} listing before. Check the code: it has ${languages.join(", ") || "none"}.`,
+					newLanguage: `The app had no ${language} listing before. Check the code, a store refuses one it does not know: the app has ${languages.join(", ") || "none"}. To remove the language again, save its texts empty.`,
 				}),
 			};
 		},
@@ -1045,20 +1104,40 @@ export const tools: RegisteredTool[] = [
 			const drafts = listings.filter(
 				(row) => row.source === "draft" && languages.includes(row.language),
 			);
-			const replaced = drafts.flatMap((draft) => {
-				const old = (source: string) =>
-					before.listings.find(
-						(l) => l.language === draft.language && l.source === source,
-					);
+			const old = (language: string, source: string) =>
+				before.listings.find(
+					(l) => l.language === language && l.source === source,
+				);
+			let room = REPLACED_LIMIT;
+			const replaced = drafts.flatMap(({ language, ...next }) => {
 				const { replacedDraft: texts } = replacedDraft(
-					old("draft"),
-					old("remote"),
+					old(language, "draft"),
+					old(language, "remote"),
 					Object.fromEntries(
-						LISTING_TEXTS.map((field) => [field, draft[field]]),
+						LISTING_TEXTS.map((field) => [field, next[field]]),
 					),
 				);
-				return texts ? [{ language: draft.language, ...texts }] : [];
+				if (!texts) return [];
+				room -= JSON.stringify(texts).length;
+				return [
+					room >= 0
+						? { language, ...texts }
+						: { language, notShown: Object.keys(texts) },
+				];
 			});
+			const alsoPending = drafts.flatMap(({ language, ...next }) => {
+				const draft = old(language, "draft");
+				const fields = olderFields(
+					draft,
+					old(language, "remote"),
+					PUBLISHED_FIELDS.filter((field) => next[field] !== draft?.[field]),
+				);
+				return fields.length > 0 ? [{ fields, language }] : [];
+			});
+			const olderSource = olderFields(
+				old(input.language, "draft"),
+				old(input.language, "remote"),
+			);
 			const tooLong = drafts.flatMap((row) =>
 				tooLongFields(app.platform, row).map((field) => ({
 					...field,
@@ -1072,14 +1151,22 @@ export const tools: RegisteredTool[] = [
 						? "Saved as drafts. Not published."
 						: "Nothing was translated: the app has no other language, or this one has no texts.",
 				translated,
-				...(replaced.length > 0 && {
-					replacedDraftNote: REPLACED_NOTE,
-					replacedDrafts: replaced,
+				...(olderSource.length > 0 && {
+					olderSource,
+					olderSourceNote: `The translation started from an earlier draft of ${input.language}. In these fields the store has another text by now. Where that is the wanted one, save it with listings_update_draft and translate again.`,
 				}),
 				...(tooLong.length > 0 && {
 					tooLong,
 					tooLongNote:
 						"The store refuses these texts. Shorten them with listings_update_draft.",
+				}),
+				...(alsoPending.length > 0 && {
+					alsoPending,
+					alsoPendingNote: ALSO_PENDING_NOTE,
+				}),
+				...(replaced.length > 0 && {
+					replacedDraftNote: `${REPLACED_NOTE} notShown = replaced as well, but too much for this answer.`,
+					replacedDrafts: replaced,
 				}),
 			};
 		},
@@ -1149,10 +1236,15 @@ export const tools: RegisteredTool[] = [
 					version: {
 						state: version.state,
 						versionString: version.versionString,
-						...(!version.isEditable && {
-							note: "This version cannot be changed any more. The user first creates a new one on the publish page.",
-							suggestedVersion: version.suggestedVersion,
-						}),
+						...(version.isEditable
+							? // Google Play has one listing and no versions of it.
+								version.state !== "ACTIVE" && {
+									note: "old = the text of this version in App Store Connect. Until it is released, customers may still see an earlier text.",
+								}
+							: {
+									note: "This version cannot be changed any more. The user first creates a new one on the publish page.",
+									suggestedVersion: version.suggestedVersion,
+								}),
 					},
 				}),
 			};

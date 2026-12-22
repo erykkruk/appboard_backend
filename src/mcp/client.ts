@@ -25,9 +25,9 @@ export function loadClientConfig(
 	const apiKey = env.APPBOARD_API_KEY?.trim();
 	if (!apiKey) {
 		throw new Error(
-			"APPBOARD_API_KEY is required. Create one via POST /api/auth/api-keys " +
-				"(see src/mcp/README.md) and export it as APPBOARD_API_KEY before " +
-				"starting the MCP server.",
+			"APPBOARD_API_KEY is required. Create a key in the panel under " +
+				"Settings, AI agents (see src/mcp/README.md) and export it as " +
+				"APPBOARD_API_KEY before starting the MCP server.",
 		);
 	}
 
