@@ -751,7 +751,9 @@ export class ListingsService {
 		fields: readonly (typeof LISTING_FIELDS)[number][],
 	) {
 		for (const field of fields) {
-			const oldVal = remote?.[field] ?? null;
+			// A row that was read from the store has every text it had: what is not
+			// set there was empty. Without that read the old text is unknown.
+			const oldVal = remote?.[field] ?? (remote?.syncedAt ? "" : null);
 			const newVal = draft[field] ?? null;
 			if (!sameText(oldVal, newVal)) {
 				await db.insert(listingHistory).values({
@@ -780,17 +782,26 @@ export class ListingsService {
 		if (fields.length === 0) return;
 		await ListingsService.recordHistory(appId, draft, remote, fields);
 		const saved = Object.fromEntries(fields.map((f) => [f, draft[f]]));
-		const live = { ...saved, syncedAt: new Date() };
 		if (remote) {
-			await db.update(listings).set(live).where(eq(listings.id, remote.id));
+			await db
+				.update(listings)
+				.set({ ...saved, ...(remote.syncedAt ? { syncedAt: new Date() } : {}) })
+				.where(eq(listings.id, remote.id));
 		} else {
-			// The next diff is measured against this row.
-			await db.insert(listings).values({
-				...live,
-				appId,
-				language: draft.language,
-				source: "remote",
-			});
+			// The next diff is measured against this row. A sync may have made it
+			// since the publish started.
+			await db
+				.insert(listings)
+				.values({
+					...saved,
+					appId,
+					language: draft.language,
+					source: "remote",
+				})
+				.onConflictDoUpdate({
+					set: saved,
+					target: [listings.appId, listings.language, listings.source],
+				});
 		}
 		await saveSentTextToVersions(appId, draft.language, saved);
 	}
