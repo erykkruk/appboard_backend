@@ -184,6 +184,26 @@ describe("App Store Connect fetch", () => {
 		expect(call).toBe(1);
 	});
 
+	it("limits how long a read may stay unanswered, but not a write", async () => {
+		const signals: (AbortSignal | null | undefined)[] = [];
+		globalThis.fetch = (async (_url: string, options?: RequestInit) => {
+			signals.push(options?.signal);
+			return jsonResponse(signals.length === 1 ? 503 : 200, {
+				"retry-after": "0",
+			});
+		}) as unknown as typeof fetch;
+
+		const ascFetch = createAscFetch(CREDENTIALS);
+		await ascFetch(`${ASC_URL_BASE}/v1/apps`);
+		await ascFetch(`${ASC_URL_BASE}/v1/apps/1`, { method: "PATCH" });
+
+		expect(signals).toHaveLength(3);
+		expect(signals[0]).toBeInstanceOf(AbortSignal);
+		// A new limit per attempt, or the retries would share what is left of it.
+		expect(signals[1]).not.toBe(signals[0]);
+		expect(signals[2]).toBeUndefined();
+	});
+
 	it("does retry a GET after a 5xx", async () => {
 		let call = 0;
 		globalThis.fetch = (async () => {

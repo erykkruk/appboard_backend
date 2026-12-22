@@ -10,13 +10,17 @@ import {
 import { and, eq } from "drizzle-orm";
 import type { ApiResource } from "node-app-store-connect-api";
 import { ListingsService } from "@/modules/listings/listings.service";
+import { publishingController } from "@/modules/publishing";
 import { PublishingService } from "@/modules/publishing/publishing.service";
+import * as providerResolver from "@/modules/stores/provider-resolver";
+import { extractAscError, isAscOutage } from "@/providers/app-store/asc-errors";
 import * as ascClient from "@/providers/app-store/client";
 import { authRequest, cleanupStores, getTestWorkspaceId } from "@/test/setup";
 import { createTestApp } from "@/test/test-helpers";
 import { encrypt } from "@/utils/crypto";
 import { db } from "@/utils/db";
 import {
+	appEvents,
 	apps,
 	appVersions,
 	listingHistory,
@@ -24,6 +28,7 @@ import {
 	stores,
 	versionLocalizations,
 } from "@/utils/db/schema";
+import { keepConnection } from "@/utils/long-request";
 
 const ASC_APP_ID = "1234567890";
 const LIVE_INFO = "info-live";
@@ -34,13 +39,20 @@ const NAME_REFUSAL = "The name you entered is already being used";
 type AscClient = Awaited<ReturnType<typeof ascClient.createAppStoreClient>>;
 
 interface AscState {
-	/** Error thrown by `update`, keyed by resource id. */
+	appInfos: ApiResource[];
+	/** Error thrown by every request, as when App Store Connect is down. */
+	down: Error | null;
+	reads: number;
+	/** Error thrown by `update` or `create`, keyed by resource id or type. */
 	refuse: Map<string, Error>;
 	submitted: string[];
 	/** Name served by an app info, keyed by its id. */
 	titles: Map<string, string>;
 	updates: { attributes?: Record<string, unknown>; id: string }[];
+	versionCopyright: string;
 	versionLocales: string[];
+	/** Texts served by the version, the same for every language. */
+	versionTexts: Record<string, string>;
 	versions: ApiResource[];
 }
 
@@ -52,19 +64,28 @@ function resource(
 	return { attributes, id, type } as ApiResource;
 }
 
-function appleRefusal(detail: string): Error {
-	return Object.assign(new Error("409 Conflict"), {
-		data: { errors: [{ code: "STATE_ERROR", detail, status: "409" }] },
+function appleRefusal(detail: string, status = "409"): Error {
+	return Object.assign(new Error(`HTTP ${status}`), {
+		data: { errors: [{ code: "STATE_ERROR", detail, status }] },
 	});
 }
 
 /** Fake App Store Connect whose first app info is the one already on sale. */
 function fakeAsc(): AscState {
 	const state: AscState = {
+		appInfos: [
+			resource("appInfos", LIVE_INFO, { appStoreState: "READY_FOR_SALE" }),
+			resource("appInfos", EDITABLE_INFO, {
+				appStoreState: "PREPARE_FOR_SUBMISSION",
+			}),
+		],
+		down: null,
+		reads: 0,
 		refuse: new Map(),
 		submitted: [],
 		titles: new Map(),
 		updates: [],
+		versionCopyright: "2025 Store",
 		versionLocales: ["en-US", "pl"],
 		versions: [
 			resource("appStoreVersions", VERSION, {
@@ -73,10 +94,13 @@ function fakeAsc(): AscState {
 				versionString: "2.0",
 			}),
 		],
+		versionTexts: {},
 	};
 
 	const client = {
 		create: async (options: { type: string }) => {
+			const refusal = state.refuse.get(options.type);
+			if (refusal) throw refusal;
 			state.submitted.push(options.type);
 			return resource(options.type, "created-1", {});
 		},
@@ -93,19 +117,14 @@ function fakeAsc(): AscState {
 			};
 		},
 		readAll: async (path: string) => {
+			state.reads++;
+			if (state.down) throw state.down;
 			if (path === `apps/${ASC_APP_ID}/appInfos`) {
-				return {
-					data: [
-						resource("appInfos", LIVE_INFO, {
-							appStoreState: "READY_FOR_SALE",
-						}),
-						resource("appInfos", EDITABLE_INFO, {
-							appStoreState: "PREPARE_FOR_SUBMISSION",
-						}),
-					],
-				};
+				return { data: state.appInfos };
 			}
 			if (path === `apps/${ASC_APP_ID}/appStoreVersions`) {
+				for (const version of state.versions)
+					version.attributes.copyright = state.versionCopyright;
 				return { data: state.versions };
 			}
 			const info = path.match(/^appInfos\/(.+)\/appInfoLocalizations$/);
@@ -123,6 +142,7 @@ function fakeAsc(): AscState {
 				return {
 					data: state.versionLocales.map((locale) =>
 						resource("appStoreVersionLocalizations", `version-loc-${locale}`, {
+							...state.versionTexts,
 							locale,
 						}),
 					),
@@ -134,7 +154,7 @@ function fakeAsc(): AscState {
 			target: { id: string },
 			options: { attributes?: Record<string, unknown> },
 		) => {
-			const refusal = state.refuse.get(target.id);
+			const refusal = state.down ?? state.refuse.get(target.id);
 			if (refusal) throw refusal;
 			state.updates.push({ attributes: options.attributes, id: target.id });
 			return target;
@@ -153,7 +173,9 @@ function restoreAsc() {
 }
 
 describe("publishing to App Store Connect reports what Apple refused", () => {
-	const app = createTestApp();
+	const app = createTestApp().group("/api", (api) =>
+		api.use(publishingController),
+	);
 	const storeIds: string[] = [];
 	let appId: string;
 	let asc: AscState;
@@ -231,7 +253,27 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 	async function seedVersionDraft(
 		language: string,
-		draft: { description?: string; title?: string },
+		draft: { description?: string; subtitle?: string; title?: string },
+	) {
+		const version = await seedVersion();
+		const base = {
+			appId,
+			description: "Old description",
+			externalId: `version-loc-${language}`,
+			keywords: "old,words",
+			language,
+			subtitle: "Old subtitle",
+			title: "Old title",
+			versionId: version.id,
+		};
+		await db.insert(versionLocalizations).values([
+			{ ...base, source: "remote" },
+			{ ...base, ...draft, isDirty: true, source: "draft" },
+		]);
+	}
+
+	async function seedVersion(
+		values: { copyright?: string; copyrightDirty?: boolean } = {},
 	) {
 		const [version] = await db
 			.insert(appVersions)
@@ -241,33 +283,35 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 				isEditable: true,
 				state: "PREPARE_FOR_SUBMISSION",
 				versionString: "2.0",
+				...values,
 			})
 			.onConflictDoUpdate({
-				set: { versionString: "2.0" },
+				set: { versionString: "2.0", ...values },
 				target: [appVersions.appId, appVersions.externalId],
 			})
 			.returning();
-		const base = {
-			appId,
-			externalId: `version-loc-${language}`,
-			language,
-			versionId: version.id,
+		return version;
+	}
+
+	async function post(path: string) {
+		const res = await app.handle(
+			authRequest(`http://localhost/api/apps/${appId}/${path}`, {
+				method: "POST",
+			}),
+		);
+		return {
+			body: (await res.json()) as Record<string, unknown> & {
+				data?: { info: string };
+			},
+			status: res.status,
 		};
-		await db.insert(versionLocalizations).values([
-			{
-				...base,
-				description: "Old description",
-				source: "remote",
-				title: "Old title",
-			},
-			{
-				...base,
-				description: draft.description ?? "Old description",
-				isDirty: true,
-				source: "draft",
-				title: draft.title ?? "Old title",
-			},
-		]);
+	}
+
+	async function publishEvents() {
+		return db
+			.select({ label: appEvents.label })
+			.from(appEvents)
+			.where(eq(appEvents.appId, appId));
 	}
 
 	async function versionDraft(language: string) {
@@ -319,6 +363,7 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 			.from(listingHistory)
 			.where(eq(listingHistory.appId, appId));
 		expect(history).toEqual([]);
+		expect(await publishEvents()).toEqual([]);
 	});
 
 	it("says that a new version is needed when none can be edited", async () => {
@@ -507,5 +552,475 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 		expect(result.report[0].status).toBe("failed");
 		expect(result.report[0].error).toBe("Invalid App Store credentials");
+	});
+
+	it("finds the editable app info by its current state attribute, in any order", async () => {
+		await seedListing("en-US", { title: "New title" });
+		await seedVersionDraft("pl", { title: "Nowy tytul" });
+		asc.appInfos = [
+			resource("appInfos", LIVE_INFO, { state: "READY_FOR_DISTRIBUTION" }),
+			resource("appInfos", EDITABLE_INFO, { state: "PREPARE_FOR_SUBMISSION" }),
+		];
+
+		await PublishingService.publishAll(appId);
+		await ListingsService.updateDraft(appId, "en-US", { title: "Newer" });
+		asc.appInfos.reverse();
+		await PublishingService.publishAll(appId);
+
+		expect(asc.updates.map((u) => [u.id, u.attributes])).toEqual([
+			[`${EDITABLE_INFO}-en-US`, { name: "New title" }],
+			[`${EDITABLE_INFO}-pl`, { name: "Nowy tytul" }],
+			[`${EDITABLE_INFO}-en-US`, { name: "Newer" }],
+		]);
+	});
+
+	it("records what the store took of a refused language, so it can be taken back", async () => {
+		await seedListing("en-US", {
+			fullDesc: "New description",
+			title: "Regretted title",
+		});
+		asc.refuse.set("version-loc-en-US", appleRefusal("Too long"));
+
+		const first = await PublishingService.publishAll(appId);
+		expect(first.report[0].error).toContain("Too long");
+		expect(first.report[0].error).toContain("were saved");
+		expect((await listing("en-US", "remote")).title).toBe("Regretted title");
+		expect((await listing("en-US", "remote")).fullDesc).toBe("Old description");
+		expect((await listing("en-US", "draft")).isDirty).toBe(true);
+
+		asc.refuse.clear();
+		await ListingsService.updateDraft(appId, "en-US", { title: "Old title" });
+		await ListingsService.publish(appId);
+
+		expect(asc.updates.map((u) => u.attributes)).toEqual([
+			{ name: "Regretted title" },
+			{ name: "Old title" },
+			{ description: "New description" },
+		]);
+		const history = await db
+			.select({
+				field: listingHistory.field,
+				newValue: listingHistory.newValue,
+				oldValue: listingHistory.oldValue,
+			})
+			.from(listingHistory)
+			.where(eq(listingHistory.appId, appId))
+			.orderBy(listingHistory.publishedAt);
+		expect(history).toContainEqual({
+			field: "title",
+			newValue: "Regretted title",
+			oldValue: "Old title",
+		});
+		expect(history).toContainEqual({
+			field: "title",
+			newValue: "Old title",
+			oldValue: "Regretted title",
+		});
+	});
+
+	it("names both parts when the store refuses both", async () => {
+		await seedListing("en-US", { fullDesc: "New", title: "New title" });
+		asc.refuse.set(`${EDITABLE_INFO}-en-US`, appleRefusal(NAME_REFUSAL));
+		asc.refuse.set("version-loc-en-US", appleRefusal("Too long"));
+
+		const result = await PublishingService.publishAll(appId);
+
+		expect(result.report[0].error).toContain(NAME_REFUSAL);
+		expect(result.report[0].error).toContain("Too long");
+	});
+
+	it("does not mark a listing as published when nothing changed", async () => {
+		await seedListing("en-US", {});
+
+		await ListingsService.publish(appId);
+
+		expect(asc.updates).toEqual([]);
+		expect((await listing("en-US", "draft")).isDirty).toBe(false);
+		expect(await publishEvents()).toEqual([]);
+	});
+
+	it("stops asking once App Store Connect does not answer", async () => {
+		const languages = ["de-DE", "en-US", "fr-FR", "it", "pl"];
+		for (const language of languages)
+			await seedListing(language, { title: `New ${language}` });
+		asc.down = appleRefusal("The service is unavailable", "503");
+
+		const { failures, published } = await ListingsService.publishDrafts(appId);
+
+		expect(asc.reads).toBe(2);
+		expect(published).toBe(0);
+		expect(failures.map((f) => f.language).sort()).toEqual(languages);
+		expect(failures.at(-1)?.error).toContain("not sent");
+		for (const language of languages)
+			expect((await listing(language, "draft")).isDirty).toBe(true);
+	});
+
+	it("goes on after a refusal and after a single hiccup", async () => {
+		await seedListing("de-DE", { title: "Neu" });
+		await seedListing("en-US", { title: "New" });
+		await seedListing("pl", { title: "Nowy" });
+		asc.refuse.set(`${EDITABLE_INFO}-en-US`, appleRefusal("Hiccup", "503"));
+
+		const { failures } = await ListingsService.publishDrafts(appId);
+
+		// de-DE is not in the store: a refusal, not an outage.
+		expect(failures.map((f) => f.language).sort()).toEqual(["de-DE", "en-US"]);
+		expect((await listing("pl", "remote")).title).toBe("Nowy");
+	});
+
+	it("stops the version drafts and the copyright too when Apple is down", async () => {
+		for (const language of ["de-DE", "en-US", "pl"])
+			await seedVersionDraft(language, { description: "New" });
+		await seedVersion({ copyright: "2026 New", copyrightDirty: true });
+		asc.down = Object.assign(new TypeError("fetch failed"), {
+			code: "ECONNREFUSED",
+		});
+
+		const result = await PublishingService.publishAll(appId);
+
+		expect(result.report.map((r) => r.status)).toEqual(
+			new Array(4).fill("failed"),
+		);
+		expect(
+			result.report.filter((r) => r.error?.includes("not sent")),
+		).toHaveLength(2);
+	});
+
+	it("sends only the fields a version draft changes", async () => {
+		await seedVersionDraft("en-US", { subtitle: "New subtitle" });
+		await seedVersionDraft("pl", { description: "Nowy opis" });
+
+		await PublishingService.publishAll(appId);
+
+		expect(asc.updates).toEqual([
+			{
+				attributes: { subtitle: "New subtitle" },
+				id: `${EDITABLE_INFO}-en-US`,
+			},
+			{ attributes: { description: "Nowy opis" }, id: "version-loc-pl" },
+		]);
+	});
+
+	it("keeps edits made in the store when a version draft is published later", async () => {
+		await seedVersionDraft("en-US", { description: "New description" });
+		asc.titles.set(EDITABLE_INFO, "Title from the store");
+		asc.versionTexts = {
+			description: "Description from the store",
+			keywords: "store,words",
+		};
+
+		await PublishingService.syncVersions(appId);
+		const draft = await versionDraft("en-US");
+		expect(draft.title).toBe("Title from the store");
+		expect(draft.keywords).toBe("store,words");
+		expect(draft.description).toBe("New description");
+		await PublishingService.publishAll(appId);
+
+		expect(asc.updates.map((u) => u.attributes)).toEqual([
+			{ description: "New description" },
+		]);
+	});
+
+	it("keeps every field that was saved before the next one", async () => {
+		await seedVersionDraft("en-US", {});
+		const save = (data: Record<string, string>) =>
+			PublishingService.updateVersionLocalization(
+				appId,
+				VERSION,
+				"version-loc-en-US",
+				data,
+			);
+
+		await save({ title: "New title" });
+		await save({ description: "New description" });
+
+		const { localizations } = await PublishingService.getVersionLocalizations(
+			appId,
+			VERSION,
+		);
+		expect(localizations[0]).toMatchObject({
+			description: "New description",
+			isDirty: true,
+			title: "New title",
+		});
+	});
+
+	it("shows and edits the store text once a version draft was sent", async () => {
+		await seedVersionDraft("en-US", { description: "New description" });
+		await PublishingService.publishAll(appId);
+		asc.versionTexts = { description: "Description from the store" };
+		await PublishingService.syncVersions(appId);
+
+		const read = async () =>
+			(await PublishingService.getVersionLocalizations(appId, VERSION))
+				.localizations[0].description;
+		expect(await read()).toBe("Description from the store");
+		await PublishingService.updateVersionLocalization(
+			appId,
+			VERSION,
+			"version-loc-en-US",
+			{ keywords: "new,words" },
+		);
+		expect(await read()).toBe("Description from the store");
+	});
+
+	it("lets the untouched fields of a listing draft follow the store", async () => {
+		await seedListing("en-US", { title: "New title" });
+		await seedListing("pl", {});
+		await db
+			.update(listings)
+			.set({ isDirty: false })
+			.where(and(eq(listings.appId, appId), eq(listings.language, "pl")));
+		asc.titles.set(EDITABLE_INFO, "Title from the store");
+		asc.versionTexts = { description: "Description from the store" };
+
+		await ListingsService.syncFromStore(appId);
+
+		expect(await listing("en-US", "draft")).toMatchObject({
+			fullDesc: "Description from the store",
+			title: "New title",
+		});
+		expect(await listing("pl", "draft")).toMatchObject({
+			fullDesc: "Description from the store",
+			title: "Title from the store",
+		});
+	});
+
+	it("reports a refused copyright and does not submit the version", async () => {
+		await seedVersionDraft("en-US", { description: "New description" });
+		await seedVersion({ copyright: "2026 New", copyrightDirty: true });
+		asc.refuse.set(VERSION, appleRefusal("Copyright is not valid"));
+
+		const result = await PublishingService.publishAll(appId, {
+			submitForReview: true,
+		});
+
+		expect(result.report).toContainEqual({
+			error: "copyright: Copyright is not valid",
+			kind: "localization",
+			ref: "copyright",
+			status: "failed",
+		});
+		expect(result.submittedForReview).toBe(false);
+		expect(asc.submitted).toEqual([]);
+	});
+
+	it("keeps an unsent copyright through a sync and sends it on its own", async () => {
+		await seedVersion({ copyright: "2026 New", copyrightDirty: true });
+
+		await PublishingService.syncVersions(appId);
+		const result = await PublishingService.publishAll(appId);
+
+		expect(asc.updates).toEqual([
+			{ attributes: { copyright: "2026 New" }, id: VERSION },
+		]);
+		expect(result.report).toEqual([
+			{ kind: "localization", ref: "copyright", status: "published" },
+		]);
+		await PublishingService.syncVersions(appId);
+		const [version] = await db
+			.select()
+			.from(appVersions)
+			.where(eq(appVersions.appId, appId));
+		expect(version.copyright).toBe("2025 Store");
+	});
+
+	it("does not submit when only a version draft was refused", async () => {
+		await seedVersionDraft("en-US", { description: "New description" });
+		asc.refuse.set("version-loc-en-US", appleRefusal("Too long"));
+
+		const result = await PublishingService.publishAll(appId, {
+			submitForReview: true,
+		});
+
+		expect(result.report[0]).toMatchObject({ ref: "en-US", status: "failed" });
+		expect(result.submittedForReview).toBe(false);
+		expect((await versionDraft("en-US")).isDirty).toBe(true);
+	});
+
+	it("keeps the report when the submission itself is refused", async () => {
+		await seedListing("en-US", { title: "New title" });
+		asc.refuse.set(
+			"reviewSubmissionItems",
+			Object.assign(new Error("HTTP 409"), {
+				data: {
+					errors: [
+						{
+							detail: "Please check associated errors to see why.",
+							meta: {
+								associatedErrors: {
+									"/v1/ageRatingDeclarations/1": [
+										{ detail: "The age rating is missing" },
+									],
+								},
+							},
+							status: "409",
+						},
+					],
+				},
+			}),
+		);
+
+		const result = await PublishingService.publishAll(appId, {
+			submitForReview: true,
+		});
+		expect(result).toMatchObject({
+			report: [{ ref: "en-US", status: "published" }],
+			submitError: "The age rating is missing",
+			submittedForReview: false,
+		});
+
+		const { body, status } = await post("publishing/submit-review");
+		expect(status).toBe(502);
+		expect(body.data?.info).toBe("The age rating is missing");
+	});
+
+	it("answers the push of all texts with an error when one was refused", async () => {
+		await seedListing("en-US", { title: "New title" });
+		await seedVersionDraft("pl", { description: "Nowy opis" });
+		asc.refuse.set("version-loc-pl", appleRefusal("Too long"));
+
+		const refused = await post("publishing/publish-localizations");
+		expect(refused.status).toBe(502);
+		expect(refused.body.data?.info).toBe("pl: Too long");
+		expect((await listing("en-US", "draft")).isDirty).toBe(false);
+
+		asc.refuse.clear();
+		const accepted = await post("publishing/publish-localizations");
+		expect(accepted).toEqual({
+			body: { errors: [], published: 1 },
+			status: 200,
+		});
+		const { listings: pending } = await PublishingService.getOverview(appId);
+		expect(pending.count).toBe(0);
+	});
+
+	it("does not count a draft of a version that is no longer editable as pending", async () => {
+		await seedVersionDraft("en-US", { description: "New description" });
+		await db
+			.update(appVersions)
+			.set({ isEditable: false, state: "READY_FOR_SALE" })
+			.where(eq(appVersions.appId, appId));
+
+		const { listings: pending } = await PublishingService.getOverview(appId);
+		expect(pending.count).toBe(0);
+		const pushed = await post("publishing/publish-localizations");
+		expect(pushed).toEqual({ body: { errors: [], published: 0 }, status: 200 });
+		expect(asc.updates).toEqual([]);
+	});
+
+	it("fails a language whose title has no place in the app info", async () => {
+		await seedVersionDraft("de-DE", { title: "Neuer Titel" });
+
+		const result = await PublishingService.publishAll(appId);
+
+		expect(result.report[0]).toMatchObject({ ref: "de-DE", status: "failed" });
+		expect((await versionDraft("de-DE")).isDirty).toBe(true);
+	});
+
+	it("stops at the first refusal of a store with one submission for all", async () => {
+		await seedListing("en-US", { title: "New title" });
+		await db
+			.update(stores)
+			.set({ type: "huawei_appgallery" })
+			.where(eq(stores.id, storeIds[storeIds.length - 1]));
+		let submitted = 0;
+		const resolver = spyOn(
+			providerResolver,
+			"resolveProviderForApp",
+		).mockReturnValue({
+			publishListings: async () => {
+				submitted++;
+			},
+			updateListing: async () => {
+				throw new Error("refused");
+			},
+		} as never);
+
+		try {
+			await expect(ListingsService.publish(appId)).rejects.toThrow("refused");
+		} finally {
+			resolver.mockRestore();
+		}
+		expect(submitted).toBe(0);
+	});
+
+	it("answers a screenshot copy that copied nothing with an error", async () => {
+		await seedVersion();
+		const copy = (targetLanguages: string[]) =>
+			app.handle(
+				authRequest(
+					`http://localhost/api/apps/${appId}/publishing/screenshots/copy`,
+					{
+						body: JSON.stringify({
+							sourceLanguage: "en-US",
+							targetLanguage: targetLanguages[0],
+							targetLanguages,
+							versionId: VERSION,
+						}),
+						headers: { "Content-Type": "application/json" },
+						method: "POST",
+					},
+				),
+			);
+
+		const res = await copy(["pl"]);
+
+		expect(res.status).toBe(400);
+		expect(
+			((await res.json()) as { data: { info: string } }).data.info,
+		).toContain("No screenshots found");
+	});
+});
+
+describe("App Store Connect errors", () => {
+	const withBody = (...errors: Record<string, unknown>[]) =>
+		Object.assign(new Error("raw body"), { data: { errors } });
+
+	it("names every refused field", () => {
+		expect(
+			extractAscError(
+				withBody(
+					{ detail: "Too long", source: { pointer: "/data/attributes/name" } },
+					{ code: "ENTITY_ERROR.ATTRIBUTE.REQUIRED", title: "Missing" },
+					{ code: "STATE_ERROR" },
+				),
+			),
+		).toBe("Too long (/data/attributes/name); Missing; STATE_ERROR");
+	});
+
+	it("tells an outage from an answer", () => {
+		const network = Object.assign(new TypeError("reset"), {
+			code: "ECONNRESET",
+		});
+		const signing = Object.assign(new Error("bad key"), {
+			code: "ERR_OSSL_ASN1_DECODE_ERROR",
+		});
+		expect(isAscOutage(withBody({ status: "429" }))).toBe(true);
+		expect(isAscOutage(withBody({ status: "503" }))).toBe(true);
+		expect(isAscOutage(network)).toBe(true);
+		expect(isAscOutage(new Error("<html>502 Bad Gateway</html>"))).toBe(true);
+		expect(isAscOutage(withBody({ status: "409" }))).toBe(false);
+		expect(isAscOutage(signing)).toBe(false);
+		expect(isAscOutage(new Error("No localization found"))).toBe(false);
+	});
+});
+
+describe("keepConnection", () => {
+	it("lifts the idle timeout for the work only", async () => {
+		const seen: (number | string)[] = [];
+		const request = new Request("http://localhost/");
+		const server = {
+			timeout: (_request: Request, seconds: number) => seen.push(seconds),
+		} as unknown as Parameters<typeof keepConnection>[0]["server"];
+
+		await keepConnection({ request, server }, async () => {
+			seen.push("work");
+		});
+		await keepConnection({ request, server }, async () => {
+			throw new Error("refused");
+		}).catch(() => seen.push("failed"));
+
+		expect(seen).toEqual([0, "work", 30, 0, 30, "failed"]);
 	});
 });
