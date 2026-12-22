@@ -7,6 +7,7 @@ import { db } from "@/utils/db";
 import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
 import { buildError, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { untouchedFields } from "./draft-sync";
 
 const log = createLogger("listings-service");
 
@@ -246,9 +247,13 @@ export class ListingsService {
 		const provider = resolveProviderForApp(app);
 
 		const fetched = await provider.fetchListings(app.externalId);
+		const before = await db
+			.select()
+			.from(listings)
+			.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
 
 		for (const listing of fetched) {
-			await db
+			const [remote] = await db
 				.insert(listings)
 				.values({
 					appId,
@@ -281,7 +286,16 @@ export class ListingsService {
 						whatsNew: listing.whatsNew,
 					},
 					target: [listings.appId, listings.language, listings.source],
-				});
+				})
+				.returning();
+			// The public page of a link import lags behind the text the user pasted
+			// into the store, so only an API read may move a draft.
+			if (app.store.connectionMode === "api") {
+				await ListingsService.moveUntouchedDraftFields(
+					before.find((r) => r.language === listing.language),
+					remote,
+				);
+			}
 		}
 
 		// Sync categories from store
@@ -306,6 +320,35 @@ export class ListingsService {
 
 		log.info({ appId, count: fetched.length }, "Listings synced from store");
 		return { synced: fetched.length };
+	}
+
+	/**
+	 * Let the draft fields that nobody edited follow the store. A draft without
+	 * unsent changes follows completely: it is the base of the next edit.
+	 */
+	private static async moveUntouchedDraftFields(
+		before: ListingRow | undefined,
+		after: ListingRow,
+	) {
+		const [draft] = await db
+			.select()
+			.from(listings)
+			.where(
+				and(
+					eq(listings.appId, after.appId),
+					eq(listings.language, after.language),
+					eq(listings.source, "draft"),
+				),
+			)
+			.limit(1);
+		if (!draft) return;
+
+		const base = draft.isDirty ? before : draft;
+		if (!base) return;
+		const moved = untouchedFields(LISTING_FIELDS, draft, base, after);
+		if (Object.keys(moved).length > 0) {
+			await db.update(listings).set(moved).where(eq(listings.id, draft.id));
+		}
 	}
 
 	static async getAll(appId: string) {
@@ -775,19 +818,8 @@ export class ListingsService {
 				}
 			}
 
-			await db
-				.insert(listings)
-				.values({
-					...data,
-					appId,
-					isDirty: true,
-					language: row.language,
-					source: "draft",
-				})
-				.onConflictDoUpdate({
-					set: { ...data, isDirty: true },
-					target: [listings.appId, listings.language, listings.source],
-				});
+			// A file may carry only some columns: the rest stays as in the store.
+			await ListingsService.updateDraft(appId, row.language, data);
 
 			imported++;
 		}

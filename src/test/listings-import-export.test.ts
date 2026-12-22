@@ -349,6 +349,29 @@ describe("Listings import/export", () => {
 			expect(listing.draft.source).toBe("draft");
 		});
 
+		it("keeps the store text of the columns a file does not have", async () => {
+			const before = await app
+				.handle(
+					authRequest(`http://localhost/api/apps/${appId}/listings/en-US`),
+				)
+				.then((r) => r.json());
+
+			await importFile(
+				"language,title\nen-US,Only a title",
+				"t.csv",
+				"text/csv",
+			);
+
+			const { draft } = await app
+				.handle(
+					authRequest(`http://localhost/api/apps/${appId}/listings/en-US`),
+				)
+				.then((r) => r.json());
+			expect(draft.title).toBe("Only a title");
+			expect(before.remote.fullDesc).toBeTruthy();
+			expect(draft.fullDesc).toBe(before.remote.fullDesc);
+		});
+
 		it("imports multiple rows at once", async () => {
 			const csv = [
 				"language,title,shortDesc",

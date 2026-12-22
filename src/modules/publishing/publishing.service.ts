@@ -4,6 +4,7 @@ import sharp from "sharp";
 import type { StoreType } from "@/config/const";
 import { AgeRatingService } from "@/modules/age-rating/age-rating.service";
 import { AssetsService } from "@/modules/assets/assets.service";
+import { untouchedFields } from "@/modules/listings/draft-sync";
 import { ListingsService } from "@/modules/listings/listings.service";
 import { PrivacyDeclarationService } from "@/modules/privacy-declaration/privacy-declaration.service";
 import { AppEventsService } from "@/modules/tracking/app-events.service";
@@ -661,6 +662,15 @@ export class PublishingService {
 				const { data: versionLocs } = await readAll(
 					`appStoreVersions/${v.id}/appStoreVersionLocalizations`,
 				);
+				const remotesBefore = await db
+					.select()
+					.from(versionLocalizations)
+					.where(
+						and(
+							eq(versionLocalizations.versionId, dbVersion.id),
+							eq(versionLocalizations.source, "remote"),
+						),
+					);
 
 				const ascLocales: string[] = [];
 
@@ -670,7 +680,7 @@ export class PublishingService {
 					ascLocales.push(locale);
 					const infoLoc = infoLocByLang?.get(locale);
 
-					await db
+					const [remote] = await db
 						.insert(versionLocalizations)
 						.values({
 							appId,
@@ -706,7 +716,12 @@ export class PublishingService {
 								versionLocalizations.language,
 								versionLocalizations.source,
 							],
-						});
+						})
+						.returning();
+					await PublishingService.moveUntouchedDraftFields(
+						remotesBefore.find((r) => r.language === locale),
+						remote,
+					);
 				}
 
 				// Remove localizations that no longer exist in ASC
@@ -746,6 +761,38 @@ export class PublishingService {
 		} catch (err) {
 			log.warn({ appId, err }, "Could not sync versions from ASC, using cache");
 			return { source: "cache" as const, synced: 0 };
+		}
+	}
+
+	/** Let the fields of an unsent version draft that nobody edited follow the store. */
+	private static async moveUntouchedDraftFields(
+		before: typeof versionLocalizations.$inferSelect | undefined,
+		after: typeof versionLocalizations.$inferSelect,
+	) {
+		if (!before) return;
+		const fields = PublishingService.VERSION_LOC_FIELDS;
+		if (fields.every((f) => (before[f] ?? null) === (after[f] ?? null))) return;
+
+		const [draft] = await db
+			.select()
+			.from(versionLocalizations)
+			.where(
+				and(
+					eq(versionLocalizations.versionId, after.versionId),
+					eq(versionLocalizations.language, after.language),
+					eq(versionLocalizations.source, "draft"),
+					eq(versionLocalizations.isDirty, true),
+				),
+			)
+			.limit(1);
+		if (!draft) return;
+
+		const moved = untouchedFields(fields, draft, before, after);
+		if (Object.keys(moved).length > 0) {
+			await db
+				.update(versionLocalizations)
+				.set(moved)
+				.where(eq(versionLocalizations.id, draft.id));
 		}
 	}
 
@@ -899,10 +946,11 @@ export class PublishingService {
 
 		const draftByLang = new Map(draftLocs.map((d) => [d.language, d]));
 
-		// Merge: draft over remote (same pattern as listings)
+		// Merge: unsent draft over remote. Once a draft is sent, the remote row
+		// is the newer text.
 		const localizations = remoteLocs.map((remote) => {
 			const draft = draftByLang.get(remote.language);
-			const merged = draft ?? remote;
+			const merged = draft?.isDirty ? draft : remote;
 			return {
 				description: merged.description ?? "",
 				isDirty: draft?.isDirty ?? false,
@@ -1368,22 +1416,38 @@ export class PublishingService {
 
 		if (!remoteLoc) buildError("notFound", { info: "Localization not found" });
 
-		// Build the draft data: start with remote values, overlay provided fields
+		// The editor saves one field at a time, so edits that were saved before
+		// and are not in the store yet stay in the draft.
+		const [unsentDraft] = await db
+			.select()
+			.from(versionLocalizations)
+			.where(
+				and(
+					eq(versionLocalizations.versionId, dbVersion.id),
+					eq(versionLocalizations.language, remoteLoc.language),
+					eq(versionLocalizations.source, "draft"),
+					eq(versionLocalizations.isDirty, true),
+				),
+			)
+			.limit(1);
+		const base = unsentDraft ?? remoteLoc;
+
+		// Build the draft data: start with the base values, overlay provided fields
 		const draftValues = {
 			appId,
-			description: data.description ?? remoteLoc.description,
+			description: data.description ?? base.description,
 			externalId: localizationId,
 			isDirty: true,
-			keywords: data.keywords ?? remoteLoc.keywords,
+			keywords: data.keywords ?? base.keywords,
 			language: remoteLoc.language,
-			marketingUrl: data.marketingUrl ?? remoteLoc.marketingUrl,
-			promotionalText: data.promotionalText ?? remoteLoc.promotionalText,
+			marketingUrl: data.marketingUrl ?? base.marketingUrl,
+			promotionalText: data.promotionalText ?? base.promotionalText,
 			source: "draft" as const,
-			subtitle: data.subtitle ?? remoteLoc.subtitle,
-			supportUrl: data.supportUrl ?? remoteLoc.supportUrl,
-			title: data.title ?? remoteLoc.title,
+			subtitle: data.subtitle ?? base.subtitle,
+			supportUrl: data.supportUrl ?? base.supportUrl,
+			title: data.title ?? base.title,
 			versionId: dbVersion.id,
-			whatsNew: data.whatsNew ?? remoteLoc.whatsNew,
+			whatsNew: data.whatsNew ?? base.whatsNew,
 		};
 
 		// Upsert draft
@@ -1507,18 +1571,14 @@ export class PublishingService {
 			let titleRefusal: string | null = null;
 
 			try {
-				// Push version localization fields
+				// Push version localization fields. A draft carries a copy of every
+				// field, so send only those it changes.
 				const versionLocAttrs: Record<string, string> = {};
-				if (draft.description != null)
-					versionLocAttrs.description = draft.description;
-				if (draft.keywords != null) versionLocAttrs.keywords = draft.keywords;
-				if (draft.whatsNew != null) versionLocAttrs.whatsNew = draft.whatsNew;
-				if (draft.promotionalText != null)
-					versionLocAttrs.promotionalText = draft.promotionalText;
-				if (draft.marketingUrl != null)
-					versionLocAttrs.marketingUrl = draft.marketingUrl;
-				if (draft.supportUrl != null)
-					versionLocAttrs.supportUrl = draft.supportUrl;
+				for (const field of PublishingService.VERSION_TEXT_FIELDS) {
+					const value = draft[field];
+					if (value != null && value !== remote?.[field])
+						versionLocAttrs[field] = value;
+				}
 
 				if (Object.keys(versionLocAttrs).length > 0) {
 					await client.update(
@@ -1530,9 +1590,8 @@ export class PublishingService {
 					);
 				}
 
-				// Push title/subtitle via appInfoLocalizations. Only when this draft
-				// changes them: they are shared with everything else that edits the
-				// app info, and a draft always carries a copy of both.
+				// Push title/subtitle via appInfoLocalizations: they are shared with
+				// everything else that edits the app info.
 				const infoAttrs: Record<string, string> = {};
 				if (draft.title != null && draft.title !== remote?.title)
 					infoAttrs.name = draft.title;
@@ -1656,16 +1715,21 @@ export class PublishingService {
 		};
 	}
 
-	// Version-localization fields the editor writes and the push sends to ASC.
-	private static readonly VERSION_LOC_FIELDS = [
-		"title",
-		"subtitle",
+	// Version-localization fields that are part of the version itself.
+	private static readonly VERSION_TEXT_FIELDS = [
 		"keywords",
 		"description",
 		"promotionalText",
 		"whatsNew",
 		"marketingUrl",
 		"supportUrl",
+	] as const;
+
+	// Version-localization fields the editor writes and the push sends to ASC.
+	private static readonly VERSION_LOC_FIELDS = [
+		"title",
+		"subtitle",
+		...PublishingService.VERSION_TEXT_FIELDS,
 	] as const;
 
 	/**
