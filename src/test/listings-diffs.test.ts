@@ -209,6 +209,40 @@ describe("Listings diffs", () => {
 
 	// ── Test 5: Multiple languages ────────────────────────────────
 
+	it("drops a language the store does not have once its texts are cleared", async () => {
+		await resetListings(appIdA);
+		await insertRemote(appIdA, "en-US", { title: "Remote Title" });
+		const save = async (language: string, data: object) => {
+			const res = await app.handle(
+				authRequest(`${BASE}/apps/${appIdA}/listings/${language}`, {
+					body: JSON.stringify(data),
+					headers: { "content-type": "application/json" },
+					method: "PUT",
+				}),
+			);
+			expect(res.status).toBe(200);
+			const rows = await db
+				.select()
+				.from(listings)
+				.where(
+					and(
+						eq(listings.appId, appIdA),
+						eq(listings.language, language),
+						eq(listings.source, "draft"),
+					),
+				);
+			return rows.length;
+		};
+		expect(await save("de", { shortDesc: "Kurz", title: "Titel" })).toBe(1);
+		expect(await save("de", { title: "" })).toBe(1);
+		expect(await save("de", { shortDesc: "" })).toBe(0);
+		expect(await save("de", { shortDesc: "" })).toBe(0);
+		// The editor starts a language without texts.
+		expect(await save("fr-FR", {})).toBe(1);
+		// Clearing a text the store has is a change to publish.
+		expect(await save("en-US", { title: "" })).toBe(1);
+	});
+
 	it("returns only languages with diffs sorted alphabetically", async () => {
 		await resetListings(appIdA);
 

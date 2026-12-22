@@ -349,11 +349,12 @@ export class ListingsService {
 				.update(listings)
 				.set({ ...data, isDirty: true })
 				.where(eq(listings.id, existing[0].id));
-			return db
+			const [saved] = await db
 				.select()
 				.from(listings)
-				.where(eq(listings.id, existing[0].id))
-				.then((r) => r[0]);
+				.where(eq(listings.id, existing[0].id));
+			await ListingsService.dropClearedLanguage(saved, data);
+			return saved;
 		}
 
 		// Create draft from remote if it exists
@@ -398,8 +399,36 @@ export class ListingsService {
 				source: "draft",
 			})
 			.returning();
+		await ListingsService.dropClearedLanguage(draft, data);
 
 		return draft;
+	}
+
+	/**
+	 * A language the store does not have goes away when its last text is
+	 * cleared. As an empty draft it would be sent with every publish, and a
+	 * store refuses a language code it does not know.
+	 */
+	private static async dropClearedLanguage(
+		draft: ListingRow,
+		data: UpdateDraftData,
+	) {
+		const cleared =
+			LISTING_FIELDS.some((field) => data[field] === "") &&
+			LISTING_FIELDS.every((field) => !draft[field]);
+		if (!cleared) return;
+		const [live] = await db
+			.select({ id: listings.id })
+			.from(listings)
+			.where(
+				and(
+					eq(listings.appId, draft.appId),
+					eq(listings.language, draft.language),
+					eq(listings.source, "remote"),
+				),
+			)
+			.limit(1);
+		if (!live) await db.delete(listings).where(eq(listings.id, draft.id));
 	}
 
 	static async getDraftDiffs(appId: string) {
