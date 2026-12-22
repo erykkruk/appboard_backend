@@ -18,6 +18,7 @@ import { asoProfileController } from "@/modules/aso-profile";
 import { assetsController } from "@/modules/assets";
 import { auditController } from "@/modules/audit";
 import { authGuard } from "@/modules/auth";
+import { apiKeyAccessGuard } from "@/modules/auth/api-key-access.guard";
 import { apiKeysController } from "@/modules/auth/api-keys.controller";
 import { bulkController } from "@/modules/bulk";
 import { dailySummaryController } from "@/modules/daily-summary";
@@ -61,7 +62,7 @@ const log = createLogger("app");
 
 const port = Number(config.PORT) || 6680;
 
-const app = new Elysia()
+export const app = new Elysia()
 	.use(
 		cors({
 			origin: config.ALLOWED_ORIGINS?.split(",") ?? [],
@@ -87,6 +88,8 @@ const app = new Elysia()
 	.use(authGuard)
 	.group("/api", (app) =>
 		app
+			// First: a guard covers only the routes registered after it.
+			.use(apiKeyAccessGuard)
 			.use(featuresController)
 			.use(featureGuard)
 			.use(vaultActionGuard)

@@ -14,6 +14,7 @@ import {
 } from "@/utils/db/schema";
 import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { panelUrl } from "@/utils/panel-url";
 import { checkRateLimit, rateLimitEnabled } from "@/utils/rate-limit";
 import {
 	buildDailySummaryEmail,
@@ -33,7 +34,6 @@ import {
 	type DailySummary,
 	type DailySummaryApp,
 	type DailySummarySettings,
-	DEFAULT_PANEL_URL,
 	SUMMARY_IDEAS_LIMIT,
 	type SummaryIdea,
 	type SummaryResearch,
@@ -61,11 +61,6 @@ type CoveredConfig = typeof appTrackingConfig.$inferSelect;
 
 function schedulerTz(): string {
 	return config.SCHEDULER_TZ || DEFAULT_SCHEDULER_TZ;
-}
-
-function dashboardUrl(appId: string): string {
-	const base = (config.PANEL_URL || DEFAULT_PANEL_URL).replace(/\/+$/, "");
-	return `${base}/apps/${appId}/dashboard`;
 }
 
 function readIdeas(value: unknown): SummaryIdea[] {
@@ -263,7 +258,7 @@ export class DailySummaryService {
 		const totals = overview.totals;
 		return {
 			appId: cfg.appId,
-			dashboardUrl: dashboardUrl(cfg.appId),
+			dashboardUrl: panelUrl(`/apps/${cfg.appId}/dashboard`),
 			declined: totals.declined,
 			devices: overview.app.devices,
 			dropped: totals.dropped,

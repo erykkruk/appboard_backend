@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import Elysia from "elysia";
 import config from "@/config";
+import type { ApiKeyAccess } from "@/config/const";
 import { auth } from "@/config/auth";
 import { db } from "@/utils/db";
 import { workspaceMembers } from "@/utils/db/schema";
@@ -32,10 +33,15 @@ export const authGuard = new Elysia({ name: "auth-guard" }).derive(
 	{ as: "scoped" },
 	async ({
 		request,
-	}): Promise<{ userId: string | null; workspaceId: string | null }> => {
+	}): Promise<{
+		/** Null for a person: only a request made with an API key has one. */
+		apiKeyAccess: ApiKeyAccess | null;
+		userId: string | null;
+		workspaceId: string | null;
+	}> => {
 		const url = new URL(request.url);
 		if (isPublicPath(url.pathname)) {
-			return { userId: null, workspaceId: null };
+			return { apiKeyAccess: null, userId: null, workspaceId: null };
 		}
 
 		const testUserId = request.headers.get("x-test-user-id");
@@ -53,6 +59,7 @@ export const authGuard = new Elysia({ name: "auth-guard" }).derive(
 			}
 
 			return {
+				apiKeyAccess: null,
 				userId: testUserId,
 				workspaceId: membership.workspaceId,
 			};
@@ -68,7 +75,11 @@ export const authGuard = new Elysia({ name: "auth-guard" }).derive(
 			if (!apiKey) {
 				buildError("unauthorized", { info: "Invalid API key" });
 			}
-			return { userId: null, workspaceId: apiKey.workspaceId };
+			return {
+				apiKeyAccess: apiKey.access,
+				userId: null,
+				workspaceId: apiKey.workspaceId,
+			};
 		}
 
 		const session = await auth.api.getSession({
@@ -91,6 +102,7 @@ export const authGuard = new Elysia({ name: "auth-guard" }).derive(
 		}
 
 		return {
+			apiKeyAccess: null,
 			userId: session.user.id,
 			workspaceId: membership.workspaceId,
 		};

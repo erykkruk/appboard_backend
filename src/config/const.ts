@@ -83,6 +83,13 @@ export type StoreConnectionMode = (typeof STORE_CONNECTION_MODES)[number];
 
 export const DEFAULT_PUBLIC_COUNTRY = "us";
 
+// What an API key may do. "drafts" reads and prepares changes that a person
+// publishes in the panel, "full" does everything a person can do there.
+export const API_KEY_ACCESS_LEVELS = ["drafts", "full"] as const;
+export type ApiKeyAccess = (typeof API_KEY_ACCESS_LEVELS)[number];
+
+export const DEFAULT_PANEL_URL = "https://app.appboard.dev";
+
 export const APP_STATUSES = ["active", "removed"] as const;
 export type AppStatus = (typeof APP_STATUSES)[number];
 

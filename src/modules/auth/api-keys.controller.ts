@@ -24,7 +24,7 @@ export const apiKeysController = new Elysia({ prefix: "/auth/api-keys" })
 		"/",
 		({ body, userId, workspaceId }) => {
 			requireSession(userId);
-			return ApiKeysService.create(workspaceId!, body.name);
+			return ApiKeysService.create(workspaceId!, body.name, body.access);
 		},
 		{
 			body: createApiKeyBody,

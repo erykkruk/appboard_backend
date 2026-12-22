@@ -1,0 +1,1 @@
+ALTER TABLE "api_keys" ADD COLUMN "access" varchar(20) DEFAULT 'full' NOT NULL;
