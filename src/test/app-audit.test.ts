@@ -5,7 +5,7 @@ import { auditController } from "@/modules/audit";
 import { AuditService } from "@/modules/audit/audit.service";
 import type { AppAuditReport } from "@/modules/audit/audit.types";
 import { db } from "@/utils/db";
-import { appAudits, apps, stores } from "@/utils/db/schema";
+import { appAudits, apps, listings, stores } from "@/utils/db/schema";
 import { errorHandler } from "@/utils/errors/errorHandler";
 import {
 	authGuard,
@@ -172,6 +172,15 @@ describe("app audit", () => {
 		stubItunes();
 		const seeded = await seedApp(getTestWorkspaceId());
 		storeIds.push(seeded.storeId);
+		await db.insert(listings).values(
+			["de-DE", "en-US"].map((language) => ({
+				appId: seeded.appId,
+				isDirty: true,
+				language,
+				source: "draft",
+				title: `Pomo ${language}`,
+			})),
+		);
 
 		const first = await app.handle(
 			authRequest(`http://localhost/api/apps/${seeded.appId}/audit`),
@@ -195,11 +204,14 @@ describe("app audit", () => {
 			report: {
 				country: string;
 				keywords: unknown[];
+				language: string;
 				store: { asoScore: number; issues: { id: string }[] };
 			};
 		};
 		expect(body.status).toBe("ready");
 		expect(body.report.country).toBe("us");
+		// The draft of this market, not the first one of any language.
+		expect(body.report.language).toBe("en-US");
 		expect(body.report.store.asoScore).toBeGreaterThan(0);
 		expect(body.report.store.asoScore).toBeLessThanOrEqual(100);
 		expect(body.report.keywords.length).toBeGreaterThan(0);

@@ -819,7 +819,7 @@ export class AuditService {
 		appId: string,
 		storeApp: AuditApp,
 		keywords: KeywordScore[],
-		language?: string,
+		language: string,
 		options: AuditOptions = {},
 	): Promise<
 		(AuditResult & { changedFields: string[]; language: string }) | null
@@ -829,10 +829,13 @@ export class AuditService {
 			.from(listings)
 			.where(and(eq(listings.appId, appId), eq(listings.source, "draft")));
 
-		if (draftRows.length === 0) return null;
-		const draftRow = language
-			? (draftRows.find((r) => r.language === language) ?? draftRows[0])
-			: draftRows[0];
+		// The draft of another language says nothing about this market.
+		const draftRow = pickListingForMarket(
+			draftRows,
+			language,
+			storeApp.country,
+		);
+		if (!draftRow) return null;
 
 		const changedFields: string[] = [];
 		if (draftRow.title && draftRow.title !== storeApp.name) {
