@@ -137,7 +137,12 @@ function unwrap<T>(response: TreatyResponse<T>): T {
  * language code may pass.
  */
 const idSchema = (hint: string) =>
-	z.string().regex(/^[0-9a-f-]{36}$/i, `Not a valid id. ${hint}`);
+	z
+		.string()
+		.regex(
+			/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
+			`Not a valid id. ${hint}`,
+		);
 const appIdSchema = idSchema("Use apps_list to find the app's id.").describe(
 	"App id from apps_list",
 );
@@ -207,7 +212,7 @@ const DASHBOARD: ToolPage = {
 const PUBLISH: ToolPage = {
 	path: "/apps/{appId}/publish",
 	shows:
-		"Every pending change with the old and the new text. The user approves by publishing there.",
+		"Every pending change with the old and the new text. The user approves by publishing there. Without a store connection they copy the texts from there into the store.",
 };
 const REVIEWS: ToolPage = {
 	path: "/apps/{appId}/reviews",
@@ -217,6 +222,8 @@ const HISTORY: ToolPage = {
 	path: "/apps/{appId}/history",
 	shows: "Every published text change with the old and the new text.",
 };
+/** The pages the API sends a person to when a key may not do something. */
+export const REFUSAL_PAGES = [PUBLISH, REVIEWS, DASHBOARD];
 const RANKINGS: ToolPage = {
 	path: "/apps/{appId}/research?tab=keywords&kw=all&country={country}",
 	shows: "The tracked keywords of the market with their positions.",

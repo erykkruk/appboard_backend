@@ -4,6 +4,7 @@ import { version } from "../../package.json";
 import type { AppBoardClient } from "./client";
 import {
 	AppBoardApiError,
+	REFUSAL_PAGES,
 	type RegisteredTool,
 	type ToolEffect,
 	type ToolPage,
@@ -89,6 +90,18 @@ function pageLink(
 	};
 }
 
+/** The page the API names in a refusal, with what the person finds there. */
+function refusalLink(url: string | null, input: PageValues): PageLink | null {
+	if (!url) return null;
+	const page = REFUSAL_PAGES.find(({ path }) =>
+		url.endsWith(path.replace("{appId}", String(input.appId))),
+	);
+	return {
+		shows: page?.shows ?? "AppBoard, where they do it themselves.",
+		url,
+	};
+}
+
 /** The link stands in its own block, so the first one stays pure JSON. */
 function contentWithLink(text: string, link: PageLink | null) {
 	return [
@@ -117,9 +130,7 @@ function advice(
 	switch (error.code) {
 		case "API_KEY_ACCESS":
 			return {
-				link: error.url
-					? { shows: "The page where they do it themselves.", url: error.url }
-					: null,
+				link: refusalLink(error.url, input),
 				text: "Do not try another way around it.",
 			};
 		case "VAULT_LOCKED":
@@ -198,9 +209,7 @@ export function buildMcpServer({
 						return {
 							content: contentWithLink(
 								JSON.stringify({ ...tool.refused(input), note: error.info }),
-								error.url && tool.page
-									? { shows: tool.page.shows, url: error.url }
-									: null,
+								refusalLink(error.url, input),
 							),
 						};
 					}

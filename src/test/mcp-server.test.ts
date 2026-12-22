@@ -223,6 +223,7 @@ describe("MCP server", () => {
 		);
 		expect(summary.isError).toBe(true);
 		expect(summary.link).toContain(url);
+		expect(mark.link).toContain("Every pending change");
 	});
 
 	it("says what to do about a refusal the user can solve", async () => {
