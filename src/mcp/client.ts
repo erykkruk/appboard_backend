@@ -7,6 +7,7 @@ import type { App } from "@/index";
 const DEFAULT_API_URL = "http://localhost:6680";
 
 export type AppBoardClient = ReturnType<typeof treaty<App>>;
+type ClientOptions = NonNullable<Parameters<typeof treaty<App>>[1]>;
 
 export type McpClientConfig = {
 	apiKey: string;
@@ -39,8 +40,12 @@ export function loadClientConfig(
  * Build the typed Eden treaty client. Every request carries the API key as a
  * bearer token, which the backend's auth guard resolves to a workspace.
  */
-export function createClient(config: McpClientConfig): AppBoardClient {
+export function createClient(
+	config: McpClientConfig,
+	options: Pick<ClientOptions, "fetcher" | "parseDate"> = {},
+): AppBoardClient {
 	return treaty<App>(config.apiUrl, {
+		...options,
 		headers: {
 			authorization: `Bearer ${config.apiKey}`,
 		},
