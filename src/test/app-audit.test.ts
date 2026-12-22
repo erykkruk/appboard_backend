@@ -366,7 +366,15 @@ describe("app audit", () => {
 				["draft", "en-GB"],
 			]),
 		).toEqual({ draft: false, language: "en-US" });
-		// No listing in the language of the market: the main one is shown.
+		// A new listing for this market counts before the store has it.
+		expect(
+			await audited("gb", [
+				["remote", "en-US"],
+				["draft", "en-US"],
+				["draft", "en-GB"],
+			]),
+		).toEqual({ draft: true, language: "en-GB" });
+		// No listing in the language of the market: the English one is shown.
 		expect(
 			await audited("pl", [
 				["remote", "de-DE"],

@@ -829,19 +829,14 @@ export class AuditService {
 			.from(listings)
 			.where(eq(listings.appId, appId));
 		const draftRows = rows.filter((r) => r.source === "draft");
-		const { country } = storeApp;
-		const shown = pickListingForMarket(
-			rows.filter((r) => r.source === "remote"),
-			language,
-			country,
-		);
-		// The draft of the listing this market reads. An app without a listing in
-		// the language of the market shows its main one there.
+		// The listing this market reads, a new one included. Without one in its
+		// language the store shows another there, in English when the app has it.
+		const shown =
+			pickListingForMarket(rows, language, storeApp.country) ??
+			pickListingForMarket(rows, "en-US", "us");
 		const draftRow = shown
 			? draftRows.find((r) => r.language === shown.language)
-			: (pickListingForMarket(draftRows, language, country) ??
-				pickListingForMarket(draftRows, "en-US", "us") ??
-				draftRows[0]);
+			: draftRows[0];
 		if (!draftRow) return null;
 
 		const changedFields: string[] = [];
