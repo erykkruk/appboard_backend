@@ -452,6 +452,15 @@ const LISTING_FIELDS = [
 	"whatsNew",
 ] as const;
 
+/** One pending text next to the one in the store, for whoever approves it. */
+interface PendingTextDiff {
+	field: string;
+	newValue: string | null;
+	oldValue: string | null;
+	/** "version" = the App Store version editor, "listing" = the listing draft. */
+	source: "listing" | "version";
+}
+
 // Per-item outcome of publishAll. `ref` is the language (listings /
 // localizations) or the asset filename/id; `error` is set only when failed.
 export interface PublishReportItem {
@@ -490,6 +499,12 @@ export class PublishingService {
 			.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
 
 		const remoteByLang = new Map(remoteListings.map((l) => [l.language, l]));
+		const diffsByLang = new Map(
+			(await ListingsService.getDraftDiffs(appId)).map((d) => [
+				d.language,
+				d.fields,
+			]),
+		);
 
 		const listingChanges = dirtyDrafts
 			.map((draft) => {
@@ -502,9 +517,17 @@ export class PublishingService {
 						changedFields.push(field);
 					}
 				}
-				return { fields: changedFields, language: draft.language };
+				return {
+					diffs: (diffsByLang.get(draft.language) ?? []).map(
+						(diff): PendingTextDiff => ({ ...diff, source: "listing" }),
+					),
+					fields: changedFields,
+					language: draft.language,
+				};
 			})
-			.filter((c) => c.fields.length > 0);
+			// `fields` never lists the video address, yet a publish sends it: a
+			// change nobody can see here would go out without being approved.
+			.filter((c) => c.fields.length > 0 || c.diffs.length > 0);
 
 		// App Store listing content lives in per-version localizations, NOT the
 		// `listings` table — fold dirty version-localization drafts into the same
@@ -1710,8 +1733,8 @@ export class PublishingService {
 
 	/**
 	 * Summarize dirty App Store version-localization drafts as listing changes
-	 * (`{ language, fields }`) so the overview/push-preview surfaces them the same
-	 * way as Google Play listing edits.
+	 * (`{ language, fields, diffs }`) so the overview/push-preview surfaces them
+	 * the same way as Google Play listing edits.
 	 */
 	static async getDirtyVersionLocalizationChanges(appId: string) {
 		const rows = await db
@@ -1723,24 +1746,45 @@ export class PublishingService {
 			)
 			.where(eq(appVersions.appId, appId));
 
-		const byVersionLang = new Map<string, Record<string, unknown>>();
+		const byVersionLang = new Map<
+			string,
+			typeof versionLocalizations.$inferSelect
+		>();
 		for (const row of rows) {
 			const vl = row.version_localizations;
 			byVersionLang.set(`${vl.versionId}:${vl.language}:${vl.source}`, vl);
 		}
 
-		const changes: { fields: string[]; language: string }[] = [];
+		const changes: {
+			diffs: PendingTextDiff[];
+			fields: string[];
+			language: string;
+		}[] = [];
 		for (const row of rows) {
 			const vl = row.version_localizations;
 			if (vl.source !== "draft" || !vl.isDirty) continue;
 			const remote = byVersionLang.get(`${vl.versionId}:${vl.language}:remote`);
+			const diffs: PendingTextDiff[] = [];
 			const fields: string[] = [];
 			for (const field of PublishingService.VERSION_LOC_FIELDS) {
-				const draftVal = (vl as Record<string, unknown>)[field] ?? null;
-				const remoteVal = remote ? (remote[field] ?? null) : null;
-				if (draftVal !== remoteVal && draftVal !== null) fields.push(field);
+				const draftVal = vl[field] ?? null;
+				const remoteVal = remote?.[field] ?? null;
+				if (draftVal === remoteVal || draftVal === null) continue;
+				fields.push(field);
+				// Same rule as ListingsService.getDraftDiffs: an empty text and one
+				// the store never had look the same to a person.
+				if (draftVal !== (remoteVal ?? "")) {
+					diffs.push({
+						field,
+						newValue: draftVal,
+						oldValue: remoteVal,
+						source: "version",
+					});
+				}
 			}
-			if (fields.length > 0) changes.push({ fields, language: vl.language });
+			if (fields.length > 0) {
+				changes.push({ diffs, fields, language: vl.language });
+			}
 		}
 		return changes;
 	}
