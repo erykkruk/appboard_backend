@@ -360,7 +360,7 @@ describe("app audit", () => {
 			await new Promise((r) => setTimeout(r, 100));
 		}
 		expect(row?.status).toBe("failed");
-		expect(row?.lastError).toBeTruthy();
+		expect(row?.lastError).toContain("not found");
 
 		const second = await app.handle(
 			authRequest(`http://localhost/api/apps/${seeded.appId}/audit`),

@@ -307,6 +307,16 @@ Six Android stores behind the `MULTI_STORE` feature flag, each with a real provi
 
 Credentials go through the E2EE vault exactly like the primary stores. `credentials.mock === true` still routes to `MockStoreProvider` for the demo seed.
 
+## Publish results (0.30.4)
+
+A publish answer is what a person (or an agent) acts on, so it must say what the store took and what it refused.
+
+- **`AppStoreProvider.updateListing` throws** `STORE_API_ERROR` with Apple's reason when any part was refused: name / subtitle, no editable version, language missing on the version. Until 0.30.4 it logged the refusal and returned, and the draft was marked published. Never swallow a refusal there again.
+- **App Store languages are published one by one**: `ListingsService.publishDrafts` returns `{ published, failures[] }`, commits only the accepted languages and leaves the refused drafts dirty. The endpoint `POST /listings/publish` (`ListingsService.publish`) answers 502 when any language was refused. Other stores send one submission for all languages, so there the first error stops everything.
+- **`publishAll`** puts every refusal in `report[]` (`status: "failed"`, readable `error`), does not submit for review when anything failed, and says so in `submittedForReview`.
+- **Name and subtitle live in an app info, not in the version.** While a version is being prepared an app has two app infos (on sale + editable) in an order Apple does not document. Use `currentAppInfo()`, never `appInfos[0]`. `syncVersions` gives each version the texts of its own app info, and a version draft sends name / subtitle only when it changes them.
+- Text of anything thrown: `errorMessage()` from `@/utils/errors` (typed errors are not `Error`s, `String(err)` gives `[object Object]`); App Store Connect errors: `extractAscError()` from `@/providers/app-store/asc-errors`.
+
 ## History + Diff System
 
 GitHub-style version control for listing fields.
