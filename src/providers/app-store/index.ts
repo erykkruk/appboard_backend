@@ -1070,7 +1070,7 @@ export class AppStoreProvider implements StoreProvider {
 			const screenshotId = reservation.id;
 
 			// imageAsset only exists once Apple has processed the upload, so it has
-			// to be read back — the reservation response never carries it. The upload
+			// to be read back: the reservation response never carries it. The upload
 			// is done either way, and the next sync fills in what is missing.
 			const uploaded = await read(`appScreenshots/${screenshotId}`).catch(
 				() => undefined,
