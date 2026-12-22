@@ -141,9 +141,9 @@ export class SettingsService {
 			if (count > 0) log.info({ count }, "Stored settings encrypted");
 		} catch (err) {
 			// Only the database error code: the error itself names the parameters.
-			const { cause } = err as { cause?: { errno?: unknown } };
+			const { cause } = err as { cause?: { code?: string; errno?: string } };
 			log.error(
-				{ code: cause?.errno },
+				{ code: cause?.errno ?? cause?.code },
 				"Encrypting stored settings failed, next try at the next start",
 			);
 		}

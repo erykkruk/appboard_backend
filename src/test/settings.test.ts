@@ -4,7 +4,7 @@ import { Elysia } from "elysia";
 import { AppleAdsService } from "@/modules/apple-ads/apple-ads.service";
 import { settingsController } from "@/modules/settings";
 import { SettingsService } from "@/modules/settings/settings.service";
-import { decrypt } from "@/utils/crypto";
+import { decrypt, encrypt } from "@/utils/crypto";
 import { db } from "@/utils/db";
 import { settings } from "@/utils/db/schema";
 import {
@@ -416,6 +416,27 @@ describe("Settings module", () => {
 			);
 			expect(await SettingsService.getRaw(B, "APPLE_ADS_PRIVATE_KEY")).toBe(
 				"apple-key-b",
+			);
+		});
+
+		it("a key saved while the start-up step runs is kept", async () => {
+			await storePlain(A, "APPLE_ADS_PRIVATE_KEY", "old-key");
+			const { id } = await stored(A, "APPLE_ADS_PRIVATE_KEY");
+
+			let step: Promise<void> | undefined;
+			await db.transaction(async (tx) => {
+				await tx
+					.update(settings)
+					.set({ isEncrypted: true, value: encrypt("new-key") })
+					.where(eq(settings.id, id));
+				// The step still reads the old row and then waits for this one.
+				step = SettingsService.encryptStoredSecrets();
+				await Bun.sleep(200);
+			});
+			await step;
+
+			expect(await SettingsService.getRaw(A, "APPLE_ADS_PRIVATE_KEY")).toBe(
+				"new-key",
 			);
 		});
 
