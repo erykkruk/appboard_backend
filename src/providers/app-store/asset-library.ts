@@ -1,9 +1,13 @@
 import type { ApiClient, ApiResource } from "node-app-store-connect-api";
 import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { isAscNotFound, isAscOutage } from "./asc-errors";
+import type { AscRequestOptions } from "./asc-fetch";
 import {
 	type DeliveryOutcome,
+	discardAll,
 	discardReservation,
+	failAfterRollback,
 	type UploadPollOptions,
 	uploadReservedParts,
 	waitForDelivery,
@@ -17,7 +21,9 @@ const log = createLogger("app-store-asset-library");
  *
  * Duo is the first device class Apple documents ONLY there: the
  * `ScreenshotDisplayType` list of the older `appScreenshotSets` has no Duo value
- * and those resources are deprecated. The model differs from sets:
+ * and those resources are deprecated. App Store Connect does answer with an
+ * `APP_IPHONE_DUO` set that shows the same placements a second time, so readers
+ * of sets have to skip it (`screenshot-sets.ts`). The model differs from sets:
  *
  * - an IMAGE is uploaded once, into the app's library;
  * - a PLACEMENT puts that image on one language of one version, inside a
@@ -27,7 +33,7 @@ const log = createLogger("app-store-asset-library");
  * share one order and one limit of screenshots.
  *
  * The rest of AppBoard keeps speaking display types, screenshot ids and set ids.
- * `APP_IPHONE_DUO` is our name for the group. The ids returned here carry a
+ * `APP_IPHONE_DUO` stands for the group. The ids returned here carry a
  * prefix, which is how delete, reorder and delete-all recognise a placement
  * without a new request parameter (the Google Play `gp-` set ids do the same).
  */
@@ -45,6 +51,15 @@ const VERSION_FEATURE = "APP_STORE_VERSIONS";
 
 const DEFAULT_MAX_SCREENSHOTS = 10;
 const MAX_PAGE_SIZE = "200";
+
+/** The group list is the same for every account and changes with new devices. */
+const GROUP_CACHE_TTL_MS = 60 * 60 * 1_000;
+
+/**
+ * For a read whose failure the caller tolerates. The full retries take half a
+ * minute, and everything else on the page would wait for them.
+ */
+export const OPTIONAL_READ = { maxAttempts: 2 } as const;
 
 const IMAGE_RESOURCE = "appAssetLibraryImages";
 const LIBRARY_RESOURCE = "appAssetLibraries";
@@ -79,6 +94,8 @@ export interface DuoScreenshot {
 	id: string;
 	imageId: string;
 	screenshotSetId: string;
+	/** Apple's state of the placement; `FAILED` = it will never be shown. */
+	state: string | null;
 	url: string;
 	width: number | null;
 }
@@ -142,22 +159,32 @@ export function resolveDuoGroup(
 	return { id, maxCount: limit?.maxCount ?? DEFAULT_MAX_SCREENSHOTS };
 }
 
-/** One lookup per client, i.e. per request: ids stay fresh without a TTL. */
-const groupByClient = new WeakMap<ApiClient, Promise<PlacementGroup>>();
+let cachedGroup: { expiresAt: number; group: PlacementGroup } | null = null;
 
-function getDuoGroup(client: ApiClient): Promise<PlacementGroup> {
-	let group = groupByClient.get(client);
-	if (!group) {
-		group = fetchDuoGroup(client);
-		groupByClient.set(client, group);
+/** Test helper: the next lookup asks App Store Connect again. */
+export function clearDuoGroupCache(): void {
+	cachedGroup = null;
+}
+
+async function getDuoGroup(
+	client: ApiClient,
+	request: AscRequestOptions = {},
+): Promise<PlacementGroup> {
+	if (cachedGroup && cachedGroup.expiresAt > Date.now()) {
+		return cachedGroup.group;
 	}
+	const group = await fetchDuoGroup(client, request);
+	cachedGroup = { expiresAt: Date.now() + GROUP_CACHE_TTL_MS, group };
 	return group;
 }
 
-async function fetchDuoGroup(client: ApiClient): Promise<PlacementGroup> {
-	const [refData] = (await client.fetchJson("appAssetLibraryRefData")) as
-		| ApiResource[]
-		| undefined[];
+async function fetchDuoGroup(
+	client: ApiClient,
+	request: AscRequestOptions,
+): Promise<PlacementGroup> {
+	const [refData] = (await client.fetchJson("appAssetLibraryRefData", {
+		...request,
+	})) as ApiResource[] | undefined[];
 	const group = resolveDuoGroup(
 		(refData?.attributes ?? {}) as AssetLibraryRefData,
 	);
@@ -173,11 +200,13 @@ async function fetchDuoGroup(client: ApiClient): Promise<PlacementGroup> {
 export async function listDuoScreenshots(
 	client: ApiClient,
 	localizationId: string,
+	request: AscRequestOptions = {},
 ): Promise<DuoScreenshot[]> {
-	const group = await getDuoGroup(client);
+	const group = await getDuoGroup(client, request);
 	const { data, included } = await client.readAll(
 		`${LOCALIZATION_RESOURCE}/${localizationId}/placements`,
 		{
+			...request,
 			params: {
 				[`fields[${IMAGE_RESOURCE}]`]: "fileSize,imageAsset,state",
 				"filter[placementGroup]": group.id,
@@ -204,6 +233,10 @@ export async function listDuoScreenshots(
 			id: toScreenshotId(placement.id),
 			imageId,
 			screenshotSetId: toSetId(localizationId),
+			state:
+				image?.state === "FAILED"
+					? "FAILED"
+					: ((placement.attributes?.state as string) ?? null),
 			url: fillTemplateUrl(asset?.templateUrl, asset?.width, asset?.height),
 			width: asset?.width ?? null,
 		};
@@ -222,10 +255,23 @@ function fillTemplateUrl(
 		.replace("{f}", "png");
 }
 
+/** What one call has put into the store, to be taken back when it fails. */
+interface AddedAssets {
+	/** Images uploaded by this call. A copy has none: its images are in use. */
+	imageIds: string[];
+	placementIds: string[];
+	/** The image whose placement was requested and not confirmed yet. */
+	placing?: string;
+}
+
 /**
  * Uploads screenshots and places them on one version localization. All or
  * nothing: every file is uploaded before the first one is placed, and when any
  * step fails the listing is put back to what it was.
+ *
+ * The images are placed before Apple has processed them (the placement waits
+ * for its image), so the order on the listing is the order of the uploads and
+ * not the order in which Apple got done.
  */
 export async function addDuoScreenshots(
 	client: ApiClient,
@@ -251,38 +297,88 @@ export async function addDuoScreenshots(
 		`apps/${appleAppId}/assetLibrary`,
 	)) as ApiResource;
 
-	const imageIds: string[] = [];
-	let placementIds: string[];
+	const added: AddedAssets = { imageIds: [], placementIds: [] };
 	try {
 		for (const file of files) {
-			imageIds.push(
-				await uploadLibraryImage(client, library.id, file, pollOptions),
-			);
+			added.imageIds.push(await uploadLibraryImage(client, library.id, file));
 		}
-		placementIds = await placeImages(client, group, localizationId, imageIds);
-	} catch (err) {
-		for (const id of imageIds) {
-			await discardReservation(
+		await placeImages(client, group, localizationId, added.imageIds, added);
+
+		for (const [index, id] of added.imageIds.entries()) {
+			// An image that is still processing after the last poll is fine: Apple
+			// finishes the placement on its own.
+			await waitForDelivery(
 				client,
 				{ id, type: IMAGE_RESOURCE },
-				"library image",
+				toLabel(files[index]),
+				pollOptions,
+				readImageOutcome,
 			);
 		}
-		throw err;
+
+		if (insertAt !== undefined && insertAt < existing.length) {
+			await moveToPosition(client, group, localizationId, added, insertAt);
+		}
+	} catch (err) {
+		await takeBack(client, localizationId, added, err);
 	}
 
-	const added = placementIds.map(toScreenshotId);
+	return added.placementIds.map(toScreenshotId);
+}
 
-	if (insertAt !== undefined && insertAt < existing.length) {
-		const current = existing.map((screenshot) => screenshot.id);
-		await orderPlacements(client, group, localizationId, [
-			...current.slice(0, insertAt),
-			...added,
-			...current.slice(insertAt),
-		]);
+/** Someone may have changed the listing during the uploads, so it is read again. */
+async function moveToPosition(
+	client: ApiClient,
+	group: PlacementGroup,
+	localizationId: string,
+	added: AddedAssets,
+	insertAt: number,
+): Promise<void> {
+	const own = added.placementIds.map(toScreenshotId);
+	const others = (await listDuoScreenshots(client, localizationId))
+		.map((screenshot) => screenshot.id)
+		.filter((id) => !own.includes(id));
+
+	await orderPlacements(client, group, localizationId, [
+		...others.slice(0, insertAt),
+		...own,
+		...others.slice(insertAt),
+	]);
+}
+
+/** Puts the listing back after a failed call and passes its error on. */
+async function takeBack(
+	client: ApiClient,
+	localizationId: string,
+	added: AddedAssets,
+	err: unknown,
+): Promise<never> {
+	const placementIds = new Set(added.placementIds);
+	if (added.placing && isAscOutage(err)) {
+		// Apple may have placed the image and only failed to say so.
+		const listed = await listDuoScreenshots(
+			client,
+			localizationId,
+			OPTIONAL_READ,
+		).catch(() => []);
+		for (const { id, imageId } of listed) {
+			if (imageId === added.placing) placementIds.add(toPlacementId(id));
+		}
 	}
 
-	return added;
+	// Placements first: Apple does not delete an image that is still placed.
+	const left = await discardAll(
+		client,
+		[
+			...[...placementIds].map((id) => ({ id, type: PLACEMENT_RESOURCE })),
+			...added.imageIds.map((id) => ({ id, type: IMAGE_RESOURCE })),
+		],
+		"iPhone Duo screenshot",
+	);
+	return failAfterRollback(
+		err,
+		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length,
+	);
 }
 
 /**
@@ -304,13 +400,19 @@ export async function copyDuoScreenshots(
 		return 0;
 	}
 
-	const placementIds = await placeImages(
-		client,
-		await getDuoGroup(client),
-		targetLocalizationId,
-		source.map((screenshot) => screenshot.imageId),
-	);
-	return placementIds.length;
+	const added: AddedAssets = { imageIds: [], placementIds: [] };
+	try {
+		await placeImages(
+			client,
+			await getDuoGroup(client),
+			targetLocalizationId,
+			source.map((screenshot) => screenshot.imageId),
+			added,
+		);
+	} catch (err) {
+		await takeBack(client, targetLocalizationId, added, err);
+	}
+	return added.placementIds.length;
 }
 
 /**
@@ -336,7 +438,12 @@ export async function removeAllDuoScreenshots(
 		toLocalizationId(screenshotSetId),
 	);
 	for (const screenshot of screenshots) {
-		await removeDuoScreenshot(client, screenshot.id);
+		try {
+			await removeDuoScreenshot(client, screenshot.id);
+		} catch (err) {
+			// Somebody else was faster.
+			if (!isAscNotFound(err)) throw err;
+		}
 	}
 	return screenshots.length;
 }
@@ -365,13 +472,15 @@ export async function reorderDuoScreenshots(
 	]);
 }
 
+const toLabel = (file: DuoScreenshotFile) =>
+	`iPhone Duo screenshot ${file.fileName}`;
+
 async function uploadLibraryImage(
 	client: ApiClient,
 	libraryId: string,
 	file: DuoScreenshotFile,
-	pollOptions?: UploadPollOptions,
 ): Promise<string> {
-	const label = `iPhone Duo screenshot ${file.fileName}`;
+	const label = toLabel(file);
 	const image = await client.create({
 		attributes: {
 			category: ASSET_CATEGORY,
@@ -391,10 +500,6 @@ async function uploadLibraryImage(
 		await discardReservation(client, image, label);
 		throw err;
 	}
-
-	// An image that is still processing can be placed already, Apple finishes the
-	// placement on its own. So running out of polls is not an error here either.
-	await waitForDelivery(client, image, label, pollOptions, readImageOutcome);
 
 	return image.id;
 }
@@ -419,37 +524,27 @@ async function placeImages(
 	group: PlacementGroup,
 	localizationId: string,
 	imageIds: string[],
-): Promise<string[]> {
-	const placementIds: string[] = [];
-	try {
-		for (const imageId of imageIds) {
-			const placement = await client.create({
-				attributes: {
-					placementGroup: group.id,
-					placementType: PLACEMENT_TYPE,
+	added: AddedAssets,
+): Promise<void> {
+	for (const imageId of imageIds) {
+		added.placing = imageId;
+		const placement = await client.create({
+			attributes: {
+				placementGroup: group.id,
+				placementType: PLACEMENT_TYPE,
+			},
+			relationships: {
+				appStoreVersionLocalization: {
+					id: localizationId,
+					type: LOCALIZATION_RESOURCE,
 				},
-				relationships: {
-					appStoreVersionLocalization: {
-						id: localizationId,
-						type: LOCALIZATION_RESOURCE,
-					},
-					image: { id: imageId, type: IMAGE_RESOURCE },
-				},
-				type: PLACEMENT_RESOURCE,
-			});
-			placementIds.push(placement.id);
-		}
-	} catch (err) {
-		for (const id of placementIds) {
-			await discardReservation(
-				client,
-				{ id, type: PLACEMENT_RESOURCE },
-				"placement",
-			);
-		}
-		throw err;
+				image: { id: imageId, type: IMAGE_RESOURCE },
+			},
+			type: PLACEMENT_RESOURCE,
+		});
+		added.placementIds.push(placement.id);
 	}
-	return placementIds;
+	added.placing = undefined;
 }
 
 async function orderPlacements(

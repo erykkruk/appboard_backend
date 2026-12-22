@@ -8,6 +8,7 @@ import {
 	getAscToken,
 	invalidateAscToken,
 } from "@/providers/app-store/asc-token";
+import { OPTIONAL_READ } from "@/providers/app-store/asset-library";
 import { createAppStoreClient } from "@/providers/app-store/client";
 import type { AppStoreApiCredentials } from "@/providers/app-store/types";
 
@@ -237,6 +238,19 @@ describe("App Store Connect fetch", () => {
 		});
 
 		expect(response.status).toBe(201);
+		expect(call).toBe(2);
+	});
+
+	it("gives a read that the caller can do without fewer attempts", async () => {
+		let call = 0;
+		globalThis.fetch = (async () => {
+			call++;
+			return jsonResponse(503, { "retry-after": "0" });
+		}) as unknown as typeof fetch;
+		const client = await createAppStoreClient(CREDENTIALS);
+
+		await client.readAll("apps", OPTIONAL_READ).catch(() => undefined);
+
 		expect(call).toBe(2);
 	});
 

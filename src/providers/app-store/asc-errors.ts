@@ -70,6 +70,11 @@ export function isAscOutage(
 	);
 }
 
+/** True when Apple says that the resource does not exist (any more). */
+export function isAscNotFound(err: unknown): boolean {
+	return Number(ascErrors(err)[0]?.status) === 404;
+}
+
 export function extractAscError(err: unknown): string {
 	const errors = ascErrors(err).flatMap((e) => {
 		const associated = Object.values(e.meta?.associatedErrors ?? {}).flat();

@@ -88,11 +88,21 @@ interface StoredImage {
 /** Everything a test may want to break. A truthy return refuses the request. */
 interface Faults {
 	create?: (options: CreateOptions) => boolean;
+	/** Applies the request and then fails to answer. */
+	createUnanswered?: (options: CreateOptions) => boolean;
+	/** The image CDN does not serve this screenshot. */
+	download?: (id: string) => boolean;
 	/** State the library image reports after the commit. */
 	imageState?: string;
 	/** Refuses the byte upload of the n-th library image (1-based). */
 	imageUpload?: number;
-	read?: (path: string) => boolean;
+	order?: () => boolean;
+	placementState?: string;
+	/** The second argument holds the options the caller passed along. */
+	read?: (path: string, request?: { maxAttempts?: number }) => boolean;
+	remove?: (path: string) => boolean;
+	/** Status of a refusal, 409 when not given. 429 and 5xx are outages. */
+	status?: number;
 }
 
 function appleError(detail: string, status = 409): Error {
@@ -126,6 +136,27 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 	const relationId = (options: CreateOptions, name: string): string =>
 		(options.relationships?.[name] as { id: string }).id;
 
+	/** Apple answers 409 when an attribute or a relationship is wrong or missing. */
+	const requireLibraryRequest = (
+		request: CreateOptions,
+		attributes: Record<string, string>,
+		relationships: Record<string, string>,
+	) => {
+		for (const [name, value] of Object.entries(attributes)) {
+			if (request.attributes?.[name] !== value) {
+				throw appleError(`attribute ${name} is not valid`);
+			}
+		}
+		for (const [name, type] of Object.entries(relationships)) {
+			const links = [request.relationships?.[name] ?? []].flat() as {
+				type: string;
+			}[];
+			if (!links.length || links.some((link) => link.type !== type)) {
+				throw appleError(`relationship ${name} is not valid`);
+			}
+		}
+	};
+
 	const imageAsset = async (image: StoredImage) => {
 		const meta = await sharp(image.bytes).metadata();
 		return {
@@ -148,87 +179,27 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 		],
 	});
 
+	/** App Store Connect shows the placements of a language as a set as well. */
+	const MIRROR_PREFIX = "mirror-";
+	const itemsOf = (setId: string): StoredImage[] =>
+		setId.startsWith(MIRROR_PREFIX)
+			? (placements.get(setId.slice(MIRROR_PREFIX.length)) ?? []).map(
+					({ imageId }) => images.get(imageId) as StoredImage,
+				)
+			: findSet(setId).items;
+
 	const client = {
 		create: async (request: CreateOptions) => {
-			calls.push(`create ${request.type}`);
-			if (faults.create?.(request)) {
-				throw appleError(`${request.type} refused`);
+			const created = await create(request);
+			if (faults.createUnanswered?.(request)) {
+				throw appleError(`${request.type} not answered`, 500);
 			}
-			const { attributes, type } = request;
-			switch (type) {
-				case "appAssetLibraryImages": {
-					const id = nextId("img");
-					const image = {
-						attributes: {
-							...reserve(id, attributes),
-							state: "AWAITING_UPLOAD",
-						},
-						id,
-						type,
-					};
-					images.set(id, image);
-					return image;
-				}
-				case "appAssetLibraryPlacements": {
-					const localizationId = relationId(
-						request,
-						"appStoreVersionLocalization",
-					);
-					const placed = placements.get(localizationId) ?? [];
-					if (placed.length >= DUO_MAX_COUNT) throw appleError("group is full");
-					const placement = {
-						id: nextId("pl"),
-						imageId: relationId(request, "image"),
-					};
-					placements.set(localizationId, [...placed, placement]);
-					return { attributes, id: placement.id, type };
-				}
-				case "appAssetLibraryPlacementOrderingRequests": {
-					const localizationId = relationId(
-						request,
-						"appStoreVersionLocalization",
-					);
-					const placed = placements.get(localizationId) ?? [];
-					const order = (
-						request.relationships?.orderedPlacements as { id: string }[]
-					).map(({ id }) => id);
-					const known = placed.map(({ id }) => id).sort();
-					if (JSON.stringify([...order].sort()) !== JSON.stringify(known)) {
-						throw appleError("the order must name every placement once");
-					}
-					placements.set(
-						localizationId,
-						order.map((id) => placed.find((p) => p.id === id) as never),
-					);
-					return { attributes, id: nextId("order"), type };
-				}
-				case "appScreenshotSets": {
-					const localizationId = relationId(
-						request,
-						"appStoreVersionLocalization",
-					);
-					const set = {
-						displayType: attributes?.screenshotDisplayType as string,
-						id: nextId("set"),
-						items: [],
-					};
-					sets.set(localizationId, [...(sets.get(localizationId) ?? []), set]);
-					return { attributes, id: set.id, type };
-				}
-				case "appScreenshots": {
-					const id = nextId("shot");
-					const shot = { attributes: reserve(id, attributes), id, type };
-					const setId = relationId(request, "appScreenshotSet");
-					findSet(setId).items.push(shot);
-					return shot;
-				}
-				default:
-					throw new Error(`Unexpected create ${type}`);
-			}
+			return created;
 		},
-		fetchJson: async (path: string) => {
+		fetchJson: async (path: string, request?: { maxAttempts?: number }) => {
 			calls.push(`get ${path}`);
-			if (faults.read?.(path)) throw appleError(`${path} refused`, 500);
+			if (faults.read?.(path, request))
+				throw appleError(`${path} refused`, 500);
 			if (path === "appAssetLibraryRefData") {
 				return [
 					{
@@ -254,19 +225,23 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 		},
 		postJson: async (path: string, body: unknown) => {
 			calls.push(`patch ${path}`);
+			if (faults.order?.()) throw appleError("order refused", faults.status);
 			const setId = path.split("/")[1];
 			const set = findSet(setId);
 			const order = (body as { data: { id: string }[] }).data;
-			set.items = order.map(
-				({ id }) => set.items.find((item) => item.id === id) as StoredImage,
-			);
+			set.items = order.map(({ id }) => {
+				const item = set.items.find((candidate) => candidate.id === id);
+				if (!item) throw appleError(`Unknown screenshot ${id}`, 404);
+				return item;
+			});
 		},
 		readAll: async (
 			path: string,
-			request?: { params?: Record<string, string> },
+			request?: { maxAttempts?: number; params?: Record<string, string> },
 		) => {
 			calls.push(`get ${path}`);
-			if (faults.read?.(path)) throw appleError(`${path} refused`, 500);
+			if (faults.read?.(path, request))
+				throw appleError(`${path} refused`, 500);
 			if (
 				path === `appStoreVersions/${versionId}/appStoreVersionLocalizations`
 			) {
@@ -294,29 +269,78 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 			}
 			const [type, id, child] = path.split("/");
 			if (type === "appScreenshotSets") {
-				return { data: findSet(id).items };
+				return { data: [...itemsOf(id)] };
 			}
 			if (child === "appScreenshotSets") {
-				return {
-					data: (sets.get(id) ?? []).map((set) => ({
-						attributes: { screenshotDisplayType: set.displayType },
-						id: set.id,
+				const listed = (sets.get(id) ?? []).map((set) => ({
+					displayType: set.displayType,
+					id: set.id,
+				}));
+				if (placements.get(id)?.length) {
+					listed.push({
+						displayType: "APP_IPHONE_DUO",
+						id: `${MIRROR_PREFIX}${id}`,
+					});
+				}
+				const withItems = request?.params?.include === "appScreenshots";
+				const included: Record<string, unknown> = {};
+				const data = listed.map(({ displayType, id: setId }) => {
+					const items = withItems ? itemsOf(setId) : [];
+					for (const item of items) included[item.id] = item;
+					return {
+						attributes: { screenshotDisplayType: displayType },
+						id: setId,
+						relationships: withItems
+							? {
+									appScreenshots: {
+										data: items.map((item) => ({
+											id: item.id,
+											type: "appScreenshots",
+										})),
+									},
+								}
+							: undefined,
 						type: "appScreenshotSets",
-					})),
-				};
+					};
+				});
+				return { data, included: { appScreenshots: included } };
 			}
 			if (child === "placements") {
 				if (request?.params?.["filter[placementGroup]"] !== DUO_GROUP_ID) {
 					throw new Error("Placements must be filtered by the Duo group");
 				}
-				const placed = placements.get(id) ?? [];
+				const params = request.params;
+				if (params["filter[placementType]"] !== "APP_SCREENSHOT") {
+					throw new Error(
+						"App previews are in the same group: filter them out",
+					);
+				}
+				if (Number(params.limit) > 200)
+					throw appleError("limit is too high", 400);
+				const placed = [...(placements.get(id) ?? [])];
+				// The store order is only promised with this sort.
+				if (params.sort !== "placementGroupPosition") {
+					placed.sort((a, b) => a.id.localeCompare(b.id));
+				}
+				const fields = params["fields[appAssetLibraryImages]"]?.split(",");
 				const included: Record<string, unknown> = {};
-				for (const { imageId } of placed) {
-					included[imageId] = images.get(imageId);
+				for (const { imageId } of params.include === "image" ? placed : []) {
+					const image = images.get(imageId) as StoredImage;
+					included[imageId] = {
+						...image,
+						attributes: Object.fromEntries(
+							Object.entries(image.attributes).filter(
+								([name]) => !fields || fields.includes(name),
+							),
+						),
+					};
 				}
 				return {
 					data: placed.map((placement) => ({
-						attributes: { placementGroup: DUO_GROUP_ID },
+						attributes: {
+							placementGroup: DUO_GROUP_ID,
+							state: faults.placementState ?? "PARENT_PREPARE_FOR_SUBMISSION",
+						},
 						id: placement.id,
 						relationships: {
 							image: {
@@ -332,7 +356,13 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 		},
 		remove: async ({ id, type }: { id: string; type: string }) => {
 			calls.push(`delete ${type}/${id}`);
+			if (faults.remove?.(`${type}/${id}`)) {
+				throw appleError(`${type} not removed`, faults.status);
+			}
 			if (type === "appAssetLibraryPlacements") {
+				if (![...placements.values()].flat().some((p) => p.id === id)) {
+					throw appleError(`Unknown placement ${id}`, 404);
+				}
 				for (const [localizationId, placed] of placements) {
 					placements.set(
 						localizationId,
@@ -348,9 +378,11 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 				images.delete(id);
 				return;
 			}
-			for (const set of [...sets.values()].flat()) {
-				set.items = set.items.filter((item) => item.id !== id);
-			}
+			const holder = [...sets.values()]
+				.flat()
+				.find((set) => set.items.some((item) => item.id === id));
+			if (!holder) throw appleError(`Unknown screenshot ${id}`, 404);
+			holder.items = holder.items.filter((item) => item.id !== id);
 		},
 		update: async (
 			resource: { id: string; type: string },
@@ -366,11 +398,116 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 					.find((item) => item.id === resource.id);
 			if (!target) throw new Error(`Unknown resource ${resource.id}`);
 			target.bytes = uploads.get(resource.id);
+			if (target.bytes?.length !== target.attributes.fileSize) {
+				throw appleError("the bytes received do not match fileSize");
+			}
 			target.attributes.imageAsset = await imageAsset(target);
 			target.attributes.state = faults.imageState ?? "PREPARE_FOR_SUBMISSION";
 			return resource as ApiResource;
 		},
 	};
+
+	async function create(request: CreateOptions) {
+		calls.push(`create ${request.type}`);
+		if (faults.create?.(request)) {
+			throw appleError(`${request.type} refused`, faults.status);
+		}
+		const { attributes, type } = request;
+		switch (type) {
+			case "appAssetLibraryImages": {
+				requireLibraryRequest(
+					request,
+					{ category: "APP_SCREENSHOTS_AND_PREVIEWS" },
+					{ assetLibrary: "appAssetLibraries" },
+				);
+				if (relationId(request, "assetLibrary") !== options.appleAppId) {
+					throw appleError("unknown asset library", 404);
+				}
+				const id = nextId("img");
+				const image = {
+					attributes: {
+						...reserve(id, attributes),
+						state: "AWAITING_UPLOAD",
+					},
+					id,
+					type,
+				};
+				images.set(id, image);
+				return image;
+			}
+			case "appAssetLibraryPlacements": {
+				requireLibraryRequest(
+					request,
+					{ placementGroup: DUO_GROUP_ID, placementType: "APP_SCREENSHOT" },
+					{
+						appStoreVersionLocalization: "appStoreVersionLocalizations",
+						image: "appAssetLibraryImages",
+					},
+				);
+				const localizationId = relationId(
+					request,
+					"appStoreVersionLocalization",
+				);
+				const placed = placements.get(localizationId) ?? [];
+				if (placed.length >= DUO_MAX_COUNT) throw appleError("group is full");
+				const placement = {
+					id: nextId("pl"),
+					imageId: relationId(request, "image"),
+				};
+				placements.set(localizationId, [...placed, placement]);
+				return { attributes, id: placement.id, type };
+			}
+			case "appAssetLibraryPlacementOrderingRequests": {
+				requireLibraryRequest(
+					request,
+					{ placementGroup: DUO_GROUP_ID },
+					{
+						appStoreVersionLocalization: "appStoreVersionLocalizations",
+						orderedPlacements: "appAssetLibraryPlacements",
+					},
+				);
+				const localizationId = relationId(
+					request,
+					"appStoreVersionLocalization",
+				);
+				const placed = placements.get(localizationId) ?? [];
+				const order = (
+					request.relationships?.orderedPlacements as { id: string }[]
+				).map(({ id }) => id);
+				const known = placed.map(({ id }) => id).sort();
+				if (JSON.stringify([...order].sort()) !== JSON.stringify(known)) {
+					throw appleError("the order must name every placement once");
+				}
+				placements.set(
+					localizationId,
+					order.map((id) => placed.find((p) => p.id === id) as never),
+				);
+				return { attributes, id: nextId("order"), type };
+			}
+			case "appScreenshotSets": {
+				const localizationId = relationId(
+					request,
+					"appStoreVersionLocalization",
+				);
+				const set = {
+					displayType: attributes?.screenshotDisplayType as string,
+					id: nextId("set"),
+					items: [],
+				};
+				sets.set(localizationId, [...(sets.get(localizationId) ?? []), set]);
+				return { attributes, id: set.id, type };
+			}
+			case "appScreenshots": {
+				const id = nextId("shot");
+				const shot = { attributes: reserve(id, attributes), id, type };
+				const setId = relationId(request, "appScreenshotSet");
+				findSet(setId).items.push(shot);
+				return shot;
+			}
+			default:
+				throw new Error(`Unexpected create ${type}`);
+		}
+	}
 
 	function findSet(setId: string) {
 		const set = [...sets.values()].flat().find((s) => s.id === setId);
@@ -397,6 +534,7 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 		if (url.startsWith(CDN_HOST)) {
 			const id = url.slice(CDN_HOST.length).split("/")[0];
 			calls.push(`download ${id}`);
+			if (faults.download?.(id)) return new Response("", { status: 404 });
 			return new Response(new Uint8Array(uploads.get(id) ?? []));
 		}
 		throw new Error(`Unexpected request to ${url}`);
@@ -414,8 +552,34 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 		faults,
 		fetchStub: fetchStub as unknown as typeof fetch,
 		images,
+		/** What somebody else does in App Store Connect. */
+		place: (localizationId: string, imageId: string) => {
+			placements.set(localizationId, [
+				...(placements.get(localizationId) ?? []),
+				{ id: nextId("pl"), imageId },
+			]);
+		},
+		screenshotName: (id: string) =>
+			[...sets.values()]
+				.flat()
+				.flatMap((set) => set.items)
+				.find((item) => item.id === id)?.attributes.fileName,
+		/** Names in a screenshot set of a language, in store order. */
+		setFiles: (localizationId: string, displayType: string) =>
+			sets
+				.get(localizationId)
+				?.find((set) => set.displayType === displayType)
+				?.items.map((item) => item.attributes.fileName) ?? [],
 		setTypes: (localizationId: string) =>
 			(sets.get(localizationId) ?? []).map((set) => set.displayType),
+		unplace: (placementId: string) => {
+			for (const [localizationId, placed] of placements) {
+				placements.set(
+					localizationId,
+					placed.filter(({ id }) => id !== placementId),
+				);
+			}
+		},
 		versionId,
 	};
 }

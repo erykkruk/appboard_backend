@@ -40,9 +40,11 @@ import {
 	IPHONE_DUO_DISPLAY_TYPE,
 	isDuoScreenshotId,
 	listDuoScreenshots,
+	OPTIONAL_READ,
 	removeDuoScreenshot,
 } from "./asset-library";
 import { createAppStoreClient } from "./client";
+import { readScreenshotSets } from "./screenshot-sets";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
 
 const log = createLogger("app-store");
@@ -495,6 +497,8 @@ export function currentAppInfo(appInfos: ApiResource[]): ApiResource {
 
 export class AppStoreProvider implements StoreProvider {
 	private readonly isMock: boolean;
+	/** Set by the first failed Duo read: a sync does not ask again per language. */
+	private duoUnavailable = false;
 
 	constructor(private readonly credentials: AppStoreCredentials) {
 		this.isMock = isMockCredentials(credentials);
@@ -899,23 +903,14 @@ export class AppStoreProvider implements StoreProvider {
 				return [];
 			}
 
-			const { data: screenshotSets } = await readAll(
-				`appStoreVersionLocalizations/${targetLoc.id}/appScreenshotSets`,
-			);
-
 			const assets: AssetData[] = [];
 
-			for (const set of (screenshotSets ?? []) as ApiResource[]) {
-				const displayType =
-					(set.attributes.screenshotDisplayType as string) ?? "unknown";
+			for (const set of await readScreenshotSets(client, targetLoc.id)) {
 				const deviceType =
-					SCREENSHOT_DISPLAY_TYPE_TO_DEVICE[displayType] ?? displayType;
+					SCREENSHOT_DISPLAY_TYPE_TO_DEVICE[set.displayType] ??
+					(set.displayType || "unknown");
 
-				const { data: screenshots } = await readAll(
-					`appScreenshotSets/${set.id}/appScreenshots`,
-				);
-
-				for (const screenshot of (screenshots ?? []) as ApiResource[]) {
+				for (const screenshot of set.screenshots) {
 					const attrs = screenshot.attributes;
 					const imageAsset = attrs.imageAsset as
 						| Record<string, unknown>
@@ -932,13 +927,22 @@ export class AppStoreProvider implements StoreProvider {
 				}
 			}
 
-			try {
-				for (const duo of await listDuoScreenshots(client, targetLoc.id)) {
-					assets.push(toDuoAsset(duo));
+			// Duo comes from another Apple API: the other devices still sync.
+			if (!this.duoUnavailable) {
+				try {
+					const placed = await listDuoScreenshots(
+						client,
+						targetLoc.id,
+						OPTIONAL_READ,
+					);
+					assets.push(...placed.map(toDuoAsset));
+				} catch (err) {
+					this.duoUnavailable = true;
+					log.warn(
+						{ appId, err, language },
+						"Could not read iPhone Duo assets",
+					);
 				}
-			} catch (err) {
-				// Duo comes from another Apple API: the other devices still sync.
-				log.warn({ appId, err, language }, "Could not read iPhone Duo assets");
 			}
 
 			log.info(
@@ -1013,18 +1017,25 @@ export class AppStoreProvider implements StoreProvider {
 					files: [{ buffer: file, fileName }],
 					localizationId: targetLoc.id,
 				});
-				const placed = await listDuoScreenshots(client, targetLoc.id);
-				const duo = placed.find((screenshot) => screenshot.id === duoId);
-				if (!duo) {
-					throw new Error(
-						`iPhone Duo screenshot ${duoId} was placed but App Store Connect does not list it`,
-					);
-				}
 				log.info(
 					{ appId, language, screenshotId: duoId },
 					"iPhone Duo screenshot uploaded to App Store Connect",
 				);
-				return toDuoAsset(duo);
+				// The upload is done: a failed look at it must not read as a failed
+				// upload. The next sync fills in what is missing.
+				const placed = await listDuoScreenshots(client, targetLoc.id).catch(
+					() => [],
+				);
+				const duo = placed.find((screenshot) => screenshot.id === duoId);
+				return duo
+					? toDuoAsset(duo)
+					: {
+							assetType: "screenshot",
+							deviceType: metadata.deviceType,
+							externalId: duoId,
+							fileSize: file.length,
+							url: "",
+						};
 			}
 
 			// Find or create the screenshot set for this device type
@@ -1059,9 +1070,12 @@ export class AppStoreProvider implements StoreProvider {
 			const screenshotId = reservation.id;
 
 			// imageAsset only exists once Apple has processed the upload, so it has
-			// to be read back — the reservation response never carries it.
-			const { data: uploaded } = await read(`appScreenshots/${screenshotId}`);
-			const imageAsset = (uploaded as unknown as ApiResource | undefined)
+			// to be read back — the reservation response never carries it. The upload
+			// is done either way, and the next sync fills in what is missing.
+			const uploaded = await read(`appScreenshots/${screenshotId}`).catch(
+				() => undefined,
+			);
+			const imageAsset = (uploaded?.data as unknown as ApiResource | undefined)
 				?.attributes?.imageAsset as Record<string, unknown> | undefined;
 
 			log.info(
