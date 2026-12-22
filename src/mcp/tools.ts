@@ -961,17 +961,12 @@ export const tools: RegisteredTool[] = [
 			const cleared =
 				PUBLISHED_FIELDS.some((field) => saved[field] === "") &&
 				PUBLISHED_FIELDS.every((field) => !listing[field]);
-			// AppBoard drops a cleared language, unless the store may have it.
-			const kept =
-				!cleared ||
-				(await api.listings.get().then(unwrap)).listings.some(
-					(l) => l.language === language,
-				);
-			if (!kept) {
+			// AppBoard drops a cleared language it has no store text of.
+			if (cleared && !live) {
 				return {
 					language,
 					status:
-						"Removed. The language was never published and has no text left in AppBoard.",
+						"Removed from AppBoard. If the language was published before, the store still has it and a sync brings it back: the user deletes it in App Store Connect or the Play Console.",
 					...replacedDraft(draft, live, saved),
 				};
 			}
@@ -985,7 +980,7 @@ export const tools: RegisteredTool[] = [
 				),
 				saved: names,
 				status: cleared
-					? "Saved as a draft. Not published. This does not remove the language: it is in the store, and a publish sends empty texts. The user deletes a language in App Store Connect or the Play Console."
+					? "Saved as a draft: empty texts. Not published. This does not remove the language from the store: the user does that in App Store Connect or the Play Console. To take the empty texts back, save the store texts again."
 					: "Saved as a draft. Not published.",
 				...replacedDraft(draft, live, saved),
 				...olderTexts(draft, live, names),

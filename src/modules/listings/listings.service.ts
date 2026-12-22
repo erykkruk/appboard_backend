@@ -405,9 +405,9 @@ export class ListingsService {
 	}
 
 	/**
-	 * A language that never was in the store goes away when its last text is
-	 * cleared. As an empty draft it would be sent with every publish, and a
-	 * store refuses a language code it does not know.
+	 * A language without a store text goes away when its last text is cleared.
+	 * As an empty draft it would be sent with every publish, and a store refuses
+	 * a language code it does not know. One the store has comes back by a sync.
 	 */
 	private static async dropClearedLanguage(
 		draft: ListingRow,
@@ -428,21 +428,7 @@ export class ListingsService {
 				),
 			)
 			.limit(1);
-		// A new language gets its store row with the next sync, not with the
-		// publish, so the history has to be asked as well.
-		const [published] = await db
-			.select({ id: listingHistory.id })
-			.from(listingHistory)
-			.where(
-				and(
-					eq(listingHistory.appId, draft.appId),
-					eq(listingHistory.language, draft.language),
-				),
-			)
-			.limit(1);
-		if (!live && !published) {
-			await db.delete(listings).where(eq(listings.id, draft.id));
-		}
+		if (!live) await db.delete(listings).where(eq(listings.id, draft.id));
 	}
 
 	static async getDraftDiffs(appId: string) {

@@ -653,22 +653,18 @@ describe("MCP server", () => {
 	});
 
 	it("says whether a language without any text left is gone", async () => {
-		const save = async (sent: object, listing: object, kept: boolean) => {
-			let saved = false;
+		const save = async (sent: object, listing: object, inStore: boolean) => {
 			const { first } = await callTool(
 				"listings_update_draft",
 				{ appId: APP_ID, language: "de", ...sent },
 				(path) => {
-					if (path.startsWith("PUT")) {
-						saved = true;
-						return { body: { listing } };
-					}
+					if (path.startsWith("PUT")) return { body: { listing } };
 					if (!path.endsWith("/listings")) {
 						const app = { platform: "ios", store: { type: "app_store" } };
 						return { body: { app } };
 					}
-					const row = { isDirty: true, language: "de", source: "draft" };
-					return { body: { listings: saved && !kept ? [] : [row] } };
+					const live = { isDirty: false, language: "de", source: "remote" };
+					return { body: { listings: inStore ? [live] : [] } };
 				},
 			);
 			return JSON.parse(first).status as string;
@@ -678,12 +674,12 @@ describe("MCP server", () => {
 		// In the store: an empty text is one more change to publish.
 		expect(await save({ title: "" }, empty, true)).toContain("does not remove");
 		const text = { fullDesc: "Text", title: "" };
-		expect(await save({ title: "" }, text, true)).toBe(
+		expect(await save({ title: "" }, text, false)).toBe(
 			"Saved as a draft. Not published.",
 		);
 		// Settings of a language that has no texts yet.
 		expect(
-			await save({ translationInstructions: "Informal" }, empty, true),
+			await save({ translationInstructions: "Informal" }, empty, false),
 		).toBe("Saved as a draft. Not published.");
 	});
 
