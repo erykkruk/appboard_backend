@@ -166,7 +166,11 @@ function advice(
 			text: "No app with this id in the workspace. Use apps_list to find it.",
 		};
 	}
-	return tool.failureNote ? { link: null, text: tool.failureNote } : null;
+	// These are given before the tool starts to work, so nothing is half done.
+	const refused = [403, 404, 422, 423].includes(error.status);
+	return tool.failureNote && !refused
+		? { link: null, text: tool.failureNote }
+		: null;
 }
 
 /**

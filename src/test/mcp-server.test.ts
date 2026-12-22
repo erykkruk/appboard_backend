@@ -288,6 +288,17 @@ describe("MCP server", () => {
 		);
 		expect(isError).toBe(true);
 		expect(first).toContain("subtitle");
+
+		const nested = await callTool(
+			"tracking_add_keywords",
+			{
+				appId: APP_ID,
+				items: [{ country: "us", keywords: ["trip"], starred: true }],
+			},
+			() => ({ body: {} }),
+		);
+		expect(nested.isError).toBe(true);
+		expect(nested.first).toContain("starred");
 	});
 
 	it("measures only in countries that have a store", async () => {
@@ -307,6 +318,8 @@ describe("MCP server", () => {
 		const unknown = await add("uk");
 		expect(unknown.isError).toBe(true);
 		expect(unknown.first).toContain("gb");
+		// Google Play is there, the App Store is not.
+		expect((await add("bd")).isError).toBe(false);
 		expect(JSON.parse((await add("GB")).first).results).toEqual([
 			{ added: 1, country: "gb", rejected: [], skipped: [] },
 		]);
@@ -370,15 +383,21 @@ describe("MCP server", () => {
 			popularity: 40,
 			...rest,
 		});
-		const { first } = await callTool("audit_get", { appId: APP_ID }, () => ({
+		const report = (path: string) =>
+			path.endsWith("/tracking")
+				? { body: { keywords: [{ country: "us", keyword: "travel" }] } }
+				: audit;
+		const audit = {
 			body: {
 				report: {
+					country: "us",
 					keywords: [
 						score("trip budget", {}),
 						score("travel", { difficulty: 92 }),
 						score("my trips", { appRank: 8, difficulty: 92 }),
 						score("rare words", { popularity: 5 }),
 						score("bank app", {}),
+						score("old trips", { appRank: 5, classification: "avoid" }),
 						score("refused", { difficulty: 0, error: "HTTP 403" }),
 					],
 					keywordsSupported: true,
@@ -387,16 +406,26 @@ describe("MCP server", () => {
 						"travel",
 						"my trips",
 						"rare words",
+						"old trips",
 						"refused",
 					],
 					store: { issues: [], strengths: [] },
 				},
 				status: "ready",
 			},
-		}));
-		const { keywords } = JSON.parse(first) as {
-			keywords: { keyword: string; recommended?: boolean }[];
 		};
+		const { first } = await callTool("audit_get", { appId: APP_ID }, report);
+		const { keywords } = JSON.parse(first) as {
+			keywords: {
+				keyword: string;
+				recommended?: boolean;
+				tracked?: boolean;
+			}[];
+		};
+		// The report was written before the audit started to track.
+		expect(
+			keywords.filter((row) => row.tracked).map((row) => row.keyword),
+		).toEqual(["travel"]);
 		expect(
 			keywords.filter((row) => row.recommended).map((row) => row.keyword),
 		).toEqual(["trip budget", "my trips"]);
@@ -406,6 +435,152 @@ describe("MCP server", () => {
 			error: "HTTP 403",
 			keyword: "refused",
 		} as never);
+
+		const details = await callTool(
+			"audit_get",
+			{ appId: APP_ID, details: true },
+			report,
+		);
+		expect(details.first).toContain('"difficulty":92');
+		expect(details.first).not.toContain("competitors");
+	});
+
+	it("does not pass a refused keyword search off as an easy keyword", async () => {
+		const { first } = await callTool(
+			"research_keyword_scores",
+			{ country: "US", keywords: ["trip"] },
+			() => ({
+				body: {
+					scores: [
+						{
+							competitors: [],
+							difficulty: 0,
+							error: "iTunes API HTTP 403",
+							keyword: "trip",
+						},
+					],
+				},
+			}),
+		);
+		expect(JSON.parse(first)).toEqual({
+			country: "us",
+			scores: [{ error: "iTunes API HTTP 403", keyword: "trip" }],
+		});
+	});
+
+	it("marks removed keywords and old positions on the board", async () => {
+		const row = (keyword: string, measuredAt: string | null, id = ROW_ID) => ({
+			bestPosition: null,
+			keyword,
+			keywordId: id || null,
+			latestPosition: measuredAt ? 7 : null,
+			measuredAt,
+		});
+		const { first } = await callTool(
+			"tracking_get_board",
+			{ appId: APP_ID, country: "us" },
+			() => ({
+				body: {
+					countries: ["us"],
+					country: "us",
+					keywords: [
+						row("new", "2026-12-22T00:10:00.000Z"),
+						// The same check, before midnight.
+						row("evening", "2026-12-21T23:10:00.000Z"),
+						row("old", "2026-12-02T23:10:00.000Z"),
+						row("removed", "2026-12-22T00:10:00.000Z", ""),
+						row("never", null),
+					],
+					metadataGap: [{ keyword: "old" }, { keyword: "never" }],
+					runs: [{ day: "2026-12-22" }, { day: "2026-12-21" }],
+				},
+			}),
+		);
+		const board = JSON.parse(first) as {
+			keywords: Record<string, unknown>[];
+			targetedNotRanked: string[];
+		};
+		const marked = (key: string) =>
+			board.keywords.filter((k) => k[key]).map((k) => k.keyword);
+		expect(marked("measuredOn")).toEqual(["old"]);
+		expect(marked("notTracked")).toEqual(["removed"]);
+		expect(marked("neverMeasured")).toEqual(["never"]);
+		expect(board.targetedNotRanked).toEqual(["old"]);
+	});
+
+	it("gives back what a rollback replaces and names what comes with it", async () => {
+		const rollback = async (draft: object) => {
+			const { first } = await callTool(
+				"history_rollback",
+				{ appId: APP_ID, historyId: ROW_ID },
+				(path) => {
+					if (path.endsWith("/listings")) {
+						const live = { language: "pl", source: "remote", title: "Live" };
+						return {
+							body: {
+								listings: [
+									{ ...live, fullDesc: "New" },
+									{
+										fullDesc: "New",
+										...draft,
+										language: "pl",
+										source: "draft",
+									},
+								],
+							},
+						};
+					}
+					if (path.startsWith("GET")) {
+						const entry = { field: "title", id: ROW_ID, language: "pl" };
+						return { body: { history: [{ ...entry, oldValue: "Before" }] } };
+					}
+					return { body: {} };
+				},
+			);
+			return JSON.parse(first) as Record<string, unknown>;
+		};
+		expect(
+			(await rollback({ isDirty: true, title: "Waiting" })).replacedDraft,
+		).toEqual({ title: "Waiting" });
+		const clean = await rollback({
+			fullDesc: "Old",
+			isDirty: false,
+			title: "Live",
+		});
+		expect(clean.replacedDraft).toBeUndefined();
+		expect(clean.alsoPending).toEqual(["fullDesc"]);
+	});
+
+	it("gives back every unpublished text a translation replaces", async () => {
+		let translated = false;
+		const { first } = await callTool(
+			"listings_translate_from",
+			{ appId: APP_ID, language: "en-US" },
+			(path) => {
+				if (path.startsWith("POST")) {
+					translated = true;
+					return { body: { results: { "de-DE": {}, pl: {} }, translated: 2 } };
+				}
+				if (!path.endsWith("/listings")) {
+					return { body: { app: { platform: "ios" } } };
+				}
+				const draft = (language: string, title: string, isDirty: boolean) => ({
+					isDirty,
+					language,
+					source: "draft",
+					title: translated ? `AI ${language}` : title,
+					updatedAt: String(translated),
+				});
+				return {
+					body: {
+						listings: [draft("pl", "Moje", true), draft("de-DE", "Alt", false)],
+					},
+				};
+			},
+		);
+		expect(JSON.parse(first).replacedDrafts).toEqual([
+			{ language: "pl", title: "Moje" },
+		]);
 	});
 
 	it("filters reviews by day and by stars", async () => {
@@ -425,6 +600,7 @@ describe("MCP server", () => {
 						review("b", 5, "2026-12-02T00:00:00.000Z"),
 						review("c", 2, "2026-12-01T00:00:00.000Z"),
 						review("d", 1, "2026-11-30T23:00:00.000Z"),
+						{ id: "e", rating: 1, reviewDate: null },
 					],
 				},
 			}),
@@ -439,7 +615,7 @@ describe("MCP server", () => {
 
 	it("says for which customers a publish is visible", async () => {
 		const publish = async (
-			type: string,
+			type: "app_store" | "google_play",
 			submittedForReview: boolean,
 			status = "published",
 		) => {
@@ -466,6 +642,10 @@ describe("MCP server", () => {
 		expect(await publish("app_store", true)).toContain("submitted for review");
 		expect(await publish("app_store", false, "failed")).toContain("refused");
 		expect(await publish("app_store", false, "")).toContain("nothing to");
+		// The usual second step after a publish.
+		expect(await publish("app_store", true, "")).toContain(
+			"was submitted for review",
+		);
 	});
 
 	it("says after a failed publish that a part may have gone through", async () => {
@@ -486,6 +666,12 @@ describe("MCP server", () => {
 		expect(isError).toBe(true);
 		expect(first).toContain("Review failed");
 		expect(first).toContain("may already be in the store");
+
+		const off = await callTool("publishing_publish", { appId: APP_ID }, () =>
+			refusal("FORBIDDEN", "Feature PUBLISHING is disabled"),
+		);
+		expect(off.first).toContain("is disabled");
+		expect(off.first).not.toContain("may already be");
 	});
 
 	it("does not send a long request back inside an error", async () => {
@@ -518,10 +704,12 @@ describe("Answer shaping", () => {
 	});
 
 	it("escapes hidden characters and stays the same JSON", () => {
-		const value = { text: "a\u2066b\u009fc\u{e007f} \u0105 \u{1f600}" };
+		const value = {
+			text: "a\u2066b\u009fc\u{e007f}\u{e0100}\ufe00\u200b\ufeff \u0105 \u{1f600}\u200d\ufe0f",
+		};
 		const json = toJson(value);
 		expect(json).toBe(
-			'{"text":"a\\u2066b\\u009fc\\udb40\\udc7f \u0105 \u{1f600}"}',
+			'{"text":"a\\u2066b\\u009fc\\udb40\\udc7f\\udb40\\udd00\\ufe00\\u200b\\ufeff \u0105 \u{1f600}\u200d\ufe0f"}',
 		);
 		expect(JSON.parse(json)).toEqual(value);
 		expect(toJson(undefined)).toBe("null");

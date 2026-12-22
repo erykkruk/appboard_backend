@@ -9,10 +9,11 @@ import type { StorePlatform } from "@/modules/ai/ai.prompts";
 
 /**
  * Characters a person does not see and a model does: control characters, line
- * breaks JSON leaves alone, text direction marks and invisible tags.
+ * breaks JSON leaves alone, text direction marks, characters without a width,
+ * invisible tags and variants. Joiners stay, emoji and some languages need them.
  */
 const HIDDEN =
-	/[\u0080-\u009f\u2028-\u202e\u2066-\u2069]|\udb40[\udc00-\udc7f]/g;
+	/[\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff]|[\ufe00-\ufe0e]|\udb40[\udc00-\uddef]/g;
 
 /** JSON in which every character of a stranger's text can be seen. */
 export function toJson(value: unknown): string {

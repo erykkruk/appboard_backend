@@ -105,6 +105,7 @@ const MAX_ERROR_DETAIL = 1000;
 export class AppBoardApiError extends Error {
 	readonly code: string | null;
 	readonly info: string | null;
+	readonly status: number;
 	readonly url: string | null;
 
 	constructor(status: number, value: unknown) {
@@ -117,6 +118,7 @@ export class AppBoardApiError extends Error {
 		} | null;
 		this.code = body?.code ?? null;
 		this.info = body?.data?.info ?? null;
+		this.status = status;
 		this.url = body?.data?.url ?? null;
 	}
 }
@@ -169,7 +171,8 @@ const countrySchema = z
 	.describe("Two-letter store country code, e.g. us, pl, de, gb");
 /** For what gets measured: a store refuses to search in any other country. */
 const storeCountrySchema = countrySchema.refine(
-	(country) => STORE_COUNTRY_CODES.includes(country),
+	// Bangladesh has Google Play and no App Store, whose countries the list has.
+	(country) => country === "bd" || STORE_COUNTRY_CODES.includes(country),
 	"Not a country with an App Store or Google Play. The United Kingdom is gb.",
 );
 const devicesSchema = z
@@ -192,7 +195,7 @@ const offsetSchema = z
 const marketItemsSchema = (country: z.ZodType<string>) =>
 	z
 		.array(
-			z.object({
+			z.strictObject({
 				country,
 				keywords: z.array(z.string().min(1).max(255)).min(1).max(100),
 			}),
@@ -225,7 +228,7 @@ const DASHBOARD: ToolPage = {
 const PUBLISH: ToolPage = {
 	path: "/apps/{appId}/publish",
 	shows:
-		"What waits for publishing, with the old and the new text. The user approves by publishing there. Without a store connection they copy the texts from there into the store.",
+		"What waits for publishing, with the old and the new text. The user approves by publishing there. Without a store connection they copy the texts from there into the store and then press 'I pasted it into the store'.",
 };
 const REVIEWS: ToolPage = {
 	path: "/apps/{appId}/reviews",
@@ -329,6 +332,9 @@ function appSummary(app: AppRow) {
 	});
 }
 
+const REPLACED_NOTE =
+	"These unpublished texts were waiting and are now replaced. AppBoard keeps no copy: show them to the user, unless they are your own.";
+
 type ListingTexts = { [field: string]: unknown; isDirty: boolean };
 
 /**
@@ -352,14 +358,43 @@ function replacedDraft(
 	if (replaced.length === 0) return {};
 	return {
 		replacedDraft: Object.fromEntries(replaced),
-		replacedDraftNote:
-			"These unpublished texts were waiting and are now replaced. AppBoard keeps no copy: show them to the user, unless they are your own.",
+		replacedDraftNote: REPLACED_NOTE,
 	};
 }
 
-/** The day of a date in an answer, as YYYY-MM-DD. */
-function day(date: unknown): string {
-	return new Date(String(date)).toISOString().slice(0, 10);
+/**
+ * An older text that goes out with the draft although nobody asked for it: a
+ * published draft is not brought up to date when the store text changes later,
+ * and saving one field makes the whole draft pending.
+ */
+function olderTexts(
+	draft: ListingTexts | undefined,
+	live: ListingTexts | undefined,
+	saved: string[],
+) {
+	if (!draft || !live || draft.isDirty) return {};
+	const alsoPending = LISTING_TEXTS.filter(
+		(field) =>
+			!saved.includes(field) &&
+			typeof draft[field] === "string" &&
+			draft[field] !== (live[field] ?? ""),
+	);
+	if (alsoPending.length === 0) return {};
+	return {
+		alsoPending,
+		alsoPendingNote:
+			"An older draft of these fields differs from the store text and is now pending as well. Read changes_get and save the store text again where the older one is not wanted.",
+	};
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The day of a date in an answer, as YYYY-MM-DD, or null without a date. */
+function day(date: unknown, daysBefore = 0): string | null {
+	const time = date ? new Date(String(date)).getTime() : Number.NaN;
+	return Number.isNaN(time)
+		? null
+		: new Date(time - daysBefore * DAY_MS).toISOString().slice(0, 10);
 }
 
 /** The numbers a keyword is chosen by, without the rivals behind them. */
@@ -375,7 +410,7 @@ function scoreSummary(score: KeywordScore) {
 			keyword: score.keyword,
 			leader: cut(score.competitors[0]?.title, 60),
 			opportunity: score.opportunity,
-			scoredAt: score.scoredAt?.slice(0, 10),
+			scoredAt: score.scoredAt && day(score.scoredAt),
 		}),
 		// Null = looked for and not found; missing = no appstoreId was given.
 		appRank: score.appRank,
@@ -507,7 +542,7 @@ export const tools: RegisteredTool[] = [
 			const notes: string[] = [];
 			if (key.data?.access === "drafts") {
 				notes.push(
-					"Your key prepares drafts. It cannot publish or reply to reviews, so do not offer that: prepare the texts and give the user the link.",
+					"Your key prepares drafts. It cannot publish or reply to reviews, and it cannot mark pasted texts as published, so do not offer that: prepare the texts and give the user the link.",
 				);
 			}
 			if (off.length > 0) {
@@ -544,7 +579,11 @@ export const tools: RegisteredTool[] = [
 					status: store.status,
 					type: store.type,
 				})),
-				vault: vault.exists ? (locked ? "locked" : "unlocked") : "not set up",
+				vault: vault.exists
+					? locked
+						? "locked"
+						: "unlocked"
+					: "not used, it is optional",
 			};
 		},
 		inputSchema: {},
@@ -608,12 +647,13 @@ export const tools: RegisteredTool[] = [
 			"minute: while status is measuring, wait 20 seconds and call again " +
 			"without refresh. A stored report comes back at once. In a country " +
 			"where the app has no tracked keywords, an audit also starts tracking " +
-			"the best ones and switches the daily rank checks on: tell the user.",
+			"the best ones (tracked: true) and switches the daily rank checks on: " +
+			"tell the user.",
 		effect: "outside",
 		handler: async (client, input) => {
-			const { report, ...state } = await client.api
-				.apps({ appId: input.appId })
-				.audit.get({
+			const api = client.api.apps({ appId: input.appId });
+			const { report, ...state } = await api.audit
+				.get({
 					query: {
 						...(input.country ? { country: input.country } : {}),
 						...(input.refresh ? { refresh: "true" } : {}),
@@ -628,9 +668,21 @@ export const tools: RegisteredTool[] = [
 						}
 					: state;
 			}
-			if (input.details) return { ...state, report };
+			if (input.details) {
+				// The rivals behind each keyword are 100,000 characters of their own.
+				const keywords = report.keywords.map(
+					({ competitors: _rivals, ...score }) => score,
+				);
+				return { ...state, report: { ...report, keywords } };
+			}
 			const allowed = new Set(report.recommendable);
-			const tracked = new Set(report.tracked);
+			// Asked now: the audit starts tracking after it wrote its report.
+			const tracking = await api.tracking.get();
+			const tracked = new Set(
+				tracking.data?.keywords
+					.filter((row) => row.country === report.country)
+					.map((row) => row.keyword) ?? report.tracked,
+			);
 			return {
 				...state,
 				ai: report.ai
@@ -657,6 +709,7 @@ export const tools: RegisteredTool[] = [
 											classification: score.classification,
 											recommended:
 												(allowed.has(score.keyword) &&
+													score.classification !== "avoid" &&
 													isWinnableScore(score) &&
 													(score.popularity ?? 0) >= MIN_POPULARITY) ||
 												null,
@@ -851,17 +904,6 @@ export const tools: RegisteredTool[] = [
 				listings.find((l) => l.language === language && l.source === source);
 			const draft = row("draft");
 			const live = row("remote");
-			// A published draft is not brought up to date when the store text
-			// changes later, and saving one field makes the whole draft pending.
-			const olderTexts =
-				draft && live && !draft.isDirty
-					? LISTING_TEXTS.filter(
-							(field) =>
-								!names.includes(field) &&
-								draft[field] !== null &&
-								draft[field] !== (live[field] ?? ""),
-						)
-					: [];
 			const languages = [
 				...new Set(listings.map((row) => row.language)),
 			].sort();
@@ -876,11 +918,7 @@ export const tools: RegisteredTool[] = [
 				saved: names,
 				status: "Saved as a draft. Not published.",
 				...replacedDraft(draft, live, saved),
-				...(olderTexts.length > 0 && {
-					alsoPending: olderTexts,
-					alsoPendingNote:
-						"An older draft of these fields differs from the store text and is now pending as well. Read changes_get and save the store text again where the older one is not wanted.",
-				}),
+				...olderTexts(draft, live, names),
 				...(names.some((name) => TRANSLATION_SETTINGS.includes(name)) && {
 					settingsNote:
 						"doNotTranslateFields and translationInstructions are settings and apply to the next translation at once.",
@@ -983,15 +1021,20 @@ export const tools: RegisteredTool[] = [
 		description:
 			"Use when one language is finished and the others should follow: " +
 			"AppBoard's AI translates every listing field from it into all other " +
-			"languages of the app and saves drafts. Unpublished drafts in those " +
-			"languages are replaced. Fields marked as do-not-translate are copied. " +
-			"Needs an OpenRouter key and takes some seconds per language.",
+			"languages of the app and saves drafts. Read changes_get first: " +
+			"unpublished drafts in those languages are replaced, and the answer " +
+			"gives them back only when every language worked. Fields marked as " +
+			"do-not-translate are copied. Needs an OpenRouter key and takes some " +
+			"seconds per language.",
 		effect: "rewrite",
 		failureNote:
 			"Some languages may already be replaced. Read changes_get before you try again.",
 		handler: async (client, input) => {
 			const api = client.api.apps({ appId: input.appId });
-			const { app } = await api.get().then(unwrap);
+			const [{ app }, before] = await Promise.all([
+				api.get().then(unwrap),
+				api.listings.get().then(unwrap),
+			]);
 			const { results, translated } = await api.listings["translate-from"]({
 				language: input.language,
 			})
@@ -999,15 +1042,29 @@ export const tools: RegisteredTool[] = [
 				.then(unwrap);
 			const { listings } = await api.listings.get().then(unwrap);
 			const languages = Object.keys(results);
-			const tooLong = listings
-				.filter((row) => row.source === "draft")
-				.filter((row) => languages.includes(row.language))
-				.flatMap((row) =>
-					tooLongFields(app.platform, row).map((field) => ({
-						...field,
-						language: row.language,
-					})),
+			const drafts = listings.filter(
+				(row) => row.source === "draft" && languages.includes(row.language),
+			);
+			const replaced = drafts.flatMap((draft) => {
+				const old = (source: string) =>
+					before.listings.find(
+						(l) => l.language === draft.language && l.source === source,
+					);
+				const { replacedDraft: texts } = replacedDraft(
+					old("draft"),
+					old("remote"),
+					Object.fromEntries(
+						LISTING_TEXTS.map((field) => [field, draft[field]]),
+					),
 				);
+				return texts ? [{ language: draft.language, ...texts }] : [];
+			});
+			const tooLong = drafts.flatMap((row) =>
+				tooLongFields(app.platform, row).map((field) => ({
+					...field,
+					language: row.language,
+				})),
+			);
 			return {
 				languages,
 				status:
@@ -1015,6 +1072,10 @@ export const tools: RegisteredTool[] = [
 						? "Saved as drafts. Not published."
 						: "Nothing was translated: the app has no other language, or this one has no texts.",
 				translated,
+				...(replaced.length > 0 && {
+					replacedDraftNote: REPLACED_NOTE,
+					replacedDrafts: replaced,
+				}),
 				...(tooLong.length > 0 && {
 					tooLong,
 					tooLongNote:
@@ -1077,7 +1138,7 @@ export const tools: RegisteredTool[] = [
 				...(editedTwice.length > 0 && {
 					editedTwice,
 					editedTwiceNote:
-						"In these languages a person also edited the App Store version. Those texts are sent last and win over yours. Point this out to the user.",
+						"In these languages a person also edited the App Store version. A publish sends all texts of that version last, also the ones not listed here, so they win over the listing texts. Point this out to the user before they publish.",
 				}),
 				images: assets,
 				status:
@@ -1260,7 +1321,7 @@ export const tools: RegisteredTool[] = [
 			const reviews = answer.reviews.filter(
 				(review) =>
 					(maxRating === undefined || review.rating <= maxRating) &&
-					(since === undefined || day(review.reviewDate) >= since),
+					(since === undefined || (day(review.reviewDate) ?? "") >= since),
 			);
 			const offset = input.offset ?? 0;
 			const page = reviews.slice(offset, offset + (input.limit ?? 20));
@@ -1359,9 +1420,8 @@ export const tools: RegisteredTool[] = [
 					group: summary.group,
 					refreshing: summary.refreshing || null,
 				}),
-				...(summary.refreshing && {
-					refreshingNote:
-						"Countries are still being read, so the numbers are not complete. Call again in a few minutes.",
+				...(summary.apps.some((app) => !app.lastRefreshedAt) && {
+					note: "The last round over the countries is not finished. A country that was never read is missing from the numbers. Try again later.",
 				}),
 				apps: summary.apps.map((app) => app.name),
 				scope: summary.scope,
@@ -1594,9 +1654,13 @@ export const tools: RegisteredTool[] = [
 				published: published.map(({ kind, ref }) => ({ kind, ref })),
 				status:
 					failed.length > 0
-						? "The store refused a part of the changes. Those are still pending."
+						? published.length > 0
+							? "The store refused a part of the changes. Those are still pending."
+							: "The store refused the changes. They are still pending."
 						: published.length === 0
-							? "There was nothing to publish."
+							? submittedForReview
+								? "No text was waiting. The version was submitted for review. Not live before Apple approves it."
+								: "There was nothing to publish."
 							: app.store.type !== "app_store"
 								? "Sent to the store."
 								: submittedForReview
@@ -1625,7 +1689,8 @@ export const tools: RegisteredTool[] = [
 			"the drafts and records them as live, so rankings can be compared " +
 			"with them. Sends nothing to the store, and images stay listed as " +
 			"waiting. Refused for connected stores: those are published with " +
-			"publishing_publish.",
+			"publishing_publish. With a key that prepares drafts the user does it " +
+			"on the page behind the link.",
 		effect: "remove",
 		handler: async (client, input) => {
 			const { published } = await client.api
@@ -1749,6 +1814,7 @@ export const tools: RegisteredTool[] = [
 				...replacedDraft(row("draft"), row("remote"), {
 					[entry.field]: entry.oldValue,
 				}),
+				...olderTexts(row("draft"), row("remote"), [entry.field]),
 			};
 		},
 		inputSchema: {
@@ -1928,7 +1994,7 @@ export const tools: RegisteredTool[] = [
 			"keywords); plus the last runs and `targetedNotRanked` = words in the " +
 			"listing the store does not rank the app for. notTracked = removed " +
 			"from tracking, listed for its history and counted in stats. " +
-			"measuredOn = this position is older than the last run. Omit country " +
+			"measuredOn = this position is older than the last checks. Omit country " +
 			"to get the first tracked market.",
 		effect: "read",
 		handler: async (client, input) => {
@@ -1939,7 +2005,8 @@ export const tools: RegisteredTool[] = [
 				})
 				.then(unwrap);
 			if (input.details) return board;
-			const lastRunDay = board.runs[0]?.day ?? "";
+			// A check that runs over midnight counts as two days.
+			const recent = day(board.runs[0]?.day, 1) ?? "";
 			const measured = new Set(
 				board.keywords
 					.filter((row) => row.measuredAt)
@@ -1960,7 +2027,7 @@ export const tools: RegisteredTool[] = [
 						inListing: row.metadataFields,
 						leader: cut(row.leader?.title, 60),
 						measuredOn:
-							row.measuredAt && day(row.measuredAt) < lastRunDay
+							(day(row.measuredAt) ?? recent) < recent
 								? day(row.measuredAt)
 								: null,
 						neverMeasured: row.measuredAt ? null : true,

@@ -32,29 +32,33 @@ function refuse(
 async function readMessage(
 	request: Request,
 ): Promise<{ message: unknown } | { refusal: Response }> {
-	// Counted while reading: a chunked body comes without a length.
 	const chunks: Uint8Array[] = [];
 	const reader = request.body?.getReader();
-	let size = 0;
-	for (
-		let part = await reader?.read();
-		part?.value;
-		part = await reader?.read()
-	) {
-		size += part.value.byteLength;
-		if (size > MAX_BODY_BYTES) {
-			await reader?.cancel();
-			return {
-				refusal: refuse(413, "PAYLOAD_TOO_LARGE", "The request is too large."),
-			};
-		}
-		chunks.push(part.value);
-	}
-
 	let message: unknown;
 	try {
+		// Counted while reading: a chunked body comes without a length.
+		let size = 0;
+		for (
+			let part = await reader?.read();
+			part?.value;
+			part = await reader?.read()
+		) {
+			size += part.value.byteLength;
+			if (size > MAX_BODY_BYTES) {
+				await reader?.cancel();
+				return {
+					refusal: refuse(
+						413,
+						"PAYLOAD_TOO_LARGE",
+						"The request is too large.",
+					),
+				};
+			}
+			chunks.push(part.value);
+		}
 		message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 	} catch {
+		// Not JSON, or the client went away while sending.
 		return {
 			refusal: refuse(400, "BAD_REQUEST", "The request body is not JSON."),
 		};

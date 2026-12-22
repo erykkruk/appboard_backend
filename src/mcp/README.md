@@ -37,7 +37,8 @@ nothing was sent and gives the link where a person does it.
 ## Run it locally over STDIO
 
 For a client that cannot use HTTP, or a backend that is not reachable from
-outside. The process runs on your machine and calls the backend's REST API.
+outside. The process runs on your machine and calls the backend's REST API. The
+backend must be version 0.32.0 or newer.
 
 | Variable             | Required | Default                     | Description                         |
 | -------------------- | -------- | --------------------------- | ----------------------------------- |
@@ -80,7 +81,7 @@ Changes: `-` = reads only (scores and ratings it measures are kept), `AppBoard` 
 | `audit_get_suggestions`          | Proposals for title, subtitle and keyword field | - |
 | `listings_list`                  | Listing texts of every language, or one language completely | - |
 | `listings_update_draft`          | Save texts of one language as a draft; names the ones that are too long and gives back unpublished texts it replaced | AppBoard |
-| `listings_translate_from`        | Translate one language into all others with AI, as drafts | AppBoard |
+| `listings_translate_from`        | Translate one language into all others with AI, as drafts; gives back unpublished texts it replaced | AppBoard |
 | `changes_get`                    | Every text that waits for publishing, old and new | - |
 | `publishing_publish`             | Publish pending changes (optionally submit for review) | store |
 | `listings_mark_published`        | Record that the user pasted the drafts into the store by hand | AppBoard |

@@ -302,6 +302,20 @@ describe("POST /mcp", () => {
 		expect(chunked.status).toBe(413);
 	});
 
+	it("does not count a client that goes away while sending as a server error", async () => {
+		const { app } = await import("@/index");
+		const res = await app.handle(
+			new Request(url, {
+				body: new ReadableStream({
+					pull: (controller) => controller.error(new Error("closed")),
+				}),
+				headers: { authorization: `Bearer ${drafts}` },
+				method: "POST",
+			}),
+		);
+		expect(res.status).toBe(400);
+	});
+
 	it("tells other methods, and a person with a browser, what this is", async () => {
 		for (const method of ["GET", "DELETE", "PUT"]) {
 			const res = await fetch(url, { method });
