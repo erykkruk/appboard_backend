@@ -4,6 +4,7 @@ import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
 import { extractAscError } from "@/providers/app-store/asc-errors";
 import { buildError, errorMessage } from "@/utils/errors";
+import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
@@ -165,11 +166,13 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/publish",
-		async ({ body, params, workspaceId }) => {
+		async ({ body, params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishAll(params.appId, {
-				submitForReview: body?.submitForReview,
-			});
+			return keepConnection({ request, server }, () =>
+				PublishingService.publishAll(params.appId, {
+					submitForReview: body?.submitForReview,
+				}),
+			);
 		},
 		{
 			body: t.Optional(
@@ -821,12 +824,14 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/versions/:versionId/publish-localizations",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
 			return refusalsAsError(
-				await PublishingService.publishVersionLocalizations(
-					params.appId,
-					params.versionId,
+				await keepConnection({ request, server }, () =>
+					PublishingService.publishVersionLocalizations(
+						params.appId,
+						params.versionId,
+					),
 				),
 			);
 		},
@@ -844,10 +849,12 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/publish-localizations",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
 			return refusalsAsError(
-				await PublishingService.publishAllDirtyLocalizations(params.appId),
+				await keepConnection({ request, server }, () =>
+					PublishingService.publishAllDirtyLocalizations(params.appId),
+				),
 			);
 		},
 		{
@@ -897,9 +904,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/submit-review",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.submitForReview(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.submitForReview(params.appId),
+			);
 		},
 		{
 			detail: {

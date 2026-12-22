@@ -16,6 +16,13 @@ export const ASC_URL_BASE = "https://api.appstoreconnect.apple.com";
 const MAX_ATTEMPTS = 6;
 
 /**
+ * How long one attempt may stay unanswered. Bun's own limit is minutes, which
+ * with the retries would hold a publish for half an hour. Only for reads and
+ * deletes: a write that was cut off here may still have been applied.
+ */
+const ATTEMPT_TIMEOUT_MS = 60_000;
+
+/**
  * Verbs that are safe to repeat. A POST is not: Apple may have created the
  * resource and still answered 503, so replaying it would duplicate a screenshot
  * reservation or a review submission. Google's client draws the same line.
@@ -69,6 +76,8 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 					`Bearer ${await getAscToken(credentials)}`,
 				);
 				requestOptions.headers = headers;
+				if (isReplayable)
+					requestOptions.signal = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
 			}
 
 			let response: Response;

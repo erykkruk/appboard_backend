@@ -28,6 +28,7 @@ import {
 	stores,
 	versionLocalizations,
 } from "@/utils/db/schema";
+import { keepConnection } from "@/utils/long-request";
 
 const ASC_APP_ID = "1234567890";
 const LIVE_INFO = "info-live";
@@ -1002,5 +1003,24 @@ describe("App Store Connect errors", () => {
 		expect(isAscOutage(withBody({ status: "409" }))).toBe(false);
 		expect(isAscOutage(signing)).toBe(false);
 		expect(isAscOutage(new Error("No localization found"))).toBe(false);
+	});
+});
+
+describe("keepConnection", () => {
+	it("lifts the idle timeout for the work only", async () => {
+		const seen: (number | string)[] = [];
+		const request = new Request("http://localhost/");
+		const server = {
+			timeout: (_request: Request, seconds: number) => seen.push(seconds),
+		} as unknown as Parameters<typeof keepConnection>[0]["server"];
+
+		await keepConnection({ request, server }, async () => {
+			seen.push("work");
+		});
+		await keepConnection({ request, server }, async () => {
+			throw new Error("refused");
+		}).catch(() => seen.push("failed"));
+
+		expect(seen).toEqual([0, "work", 30, 0, 30, "failed"]);
 	});
 });
