@@ -326,7 +326,7 @@ A publish answer is what a person (or an agent) acts on, so it must say what the
 
 GitHub-style version control for listing fields.
 
-- **History**: `src/modules/history/` — `GET /apps/:id/history` (filters: `language`, `field`), `POST /apps/:id/history/:historyId/rollback`. Rollback saves the old value through `ListingsService.updateDraft`; a text that was not set before is taken back by sending an empty one.
+- **History**: `src/modules/history/`, `GET /apps/:id/history` (filters: `language`, `field`), `POST /apps/:id/history/:historyId/rollback`. Rollback saves the old value through `ListingsService.updateDraft`; an old text that was empty is taken back by sending an empty one, an unknown one (null) is refused with 400 for API-connected stores.
 - **Draft diffs**: `ListingsService.getDraftDiffs(appId)` in `listings.service.ts` + endpoint `GET /apps/:id/listings/diffs` — compares draft vs remote listings per language, returns only changed fields.
 - **Hand publish**: `POST /apps/:id/listings/mark-published` (`ListingsService.markPublished`) is the way out for apps with no store API (link import, local apps): no provider call, but the same `commitPublished` tail as a real publish - history rows, `listing_published` event with `meta.manual = true`, remote rows brought up to date (created when missing, so the next diff is measured against what the user pasted), drafts clean. 400 for API-connected stores - they use `/publish`.
 - **Underlying data**: `listingHistory` table tracks `oldValue`/`newValue` per field per language on publish.
