@@ -307,6 +307,27 @@ Six Android stores behind the `MULTI_STORE` feature flag, each with a real provi
 
 Credentials go through the E2EE vault exactly like the primary stores. `credentials.mock === true` still routes to `MockStoreProvider` for the demo seed.
 
+## Access of API keys (`drafts` and `full`, 0.32.0)
+
+`api_keys.access`: `full` can do what a person can do in the workspace, `drafts` reads and prepares work that a person publishes later. The panel suggests `drafts` for an AI agent. Keys made before 0.32.0 are `full`.
+
+- **Deny by default**: `src/modules/auth/api-key-access.guard.ts` runs first inside the `/api` group. Every route that changes something is closed to a `drafts` key unless it is in `DRAFTS_KEY_ROUTES`; every read is open unless it is in `CLOSED_READS` or under `/settings`. It compares the pattern of the matched route, never the address.
+- **To open a route**: read what its handler does (store write, e-mail, a fetch of an address from the request, credentials, deleting something a person made), add `METHOD /api/...` to `DRAFTS_KEY_ROUTES` and to the list in `src/test/api-key-access.test.ts`. That test walks the real route table, so a route that is new or renamed shows up there.
+- **A new read** that can answer with a password, a key or App Review notes belongs in `CLOSED_READS`.
+- **Closed fields** (`CLOSED_FIELDS`): `notifyEmail` of the tracking config is refused although the route is open. Reviews and competitor pages are written by strangers and an agent reads them; an e-mail address for reports would be a way to send workspace data to one of them. `/tracking/daily-summary` is closed for the same reason, and `model` on the research routes because a model can search the web.
+- **Refusal**: 403 `{ code: "API_KEY_ACCESS", data: { info, url } }`. `info` is one sentence for the agent, `url` the panel page where a person does it (`panelUrl()`, env `PANEL_URL`).
+
+## Hosted MCP server (`src/mcp/`, `src/modules/mcp/`, 0.32.0)
+
+`POST /mcp`, reachable as `<panel>/mcp` (hosted: https://app.appboard.dev/mcp). Tool table and setup: `src/mcp/README.md`.
+
+- **One registry, two transports**: tools live in `src/mcp/tools.ts`, `buildMcpServer({ client, panelUrl })` in `src/mcp/server.ts` turns them into a server. `src/mcp/index.ts` runs it over STDIO against a remote API, `src/modules/mcp/index.ts` over Streamable HTTP without sessions (a new server per request). A tool added to the registry is in both.
+- **The inner call carries only the key**: the hosted route is mounted before the auth guard, checks the bearer key itself and calls `app.handle` with that key and no other header or cookie. Access is decided by the API's guards alone. Never add a shortcut into a service there.
+- **A tool** is a thin wrapper over REST routes: no business logic. It declares `effect` (the three hints follow from it), `page` (the panel page behind the link) and a description that starts with when to use it. Ids and languages become part of an address and Eden does not encode them, so they go through `idSchema` / `languageSchema`.
+- **Links**: the first text block is pure JSON, the second one the link for the user and what they see there. `refused` is set where a refusal is the normal way (publish, reply, mark as published): the tool then answers "nothing was sent" with the link instead of an error. Never let a result read as if something was published.
+- **Sizes**: a model pays for every character. Lists leave out what the next step does not need (`src/mcp/shape.ts`) and say how to get the rest (`details`, `language`, `country`, `offset`). Ordinary answers stay under about 8,000 characters. When a REST answer grows, look at the tool that passes it on.
+- **Streams**: the answer is an event stream with a keep-alive every 15 s, which is what keeps a slow tool alive past the server's 30 s idle timeout and the panel's proxy. Do not switch to JSON answers.
+
 ## Publish results (0.30.4)
 
 A publish answer is what a person (or an agent) acts on, so it must say what the store took and what it refused.
@@ -322,6 +343,7 @@ A publish answer is what a person (or an agent) acts on, so it must say what the
 GitHub-style version control for listing fields.
 
 - **History**: `src/modules/history/` — `GET /apps/:id/history` (filters: `language`, `field`), `POST /apps/:id/history/:historyId/rollback`. Rollback updates the draft listing and marks `isDirty`.
+- **Every pending text**: `GET /apps/:id/publishing/overview` is the one place that knows them all (listing drafts and App Store version drafts). Each `listings.changes` entry has `diffs: { field, oldValue, newValue, source }[]`; `fields` names the same ones. A draft field that is null is not sent by a publish and is not listed.
 - **Draft diffs**: `ListingsService.getDraftDiffs(appId)` in `listings.service.ts` + endpoint `GET /apps/:id/listings/diffs` — compares draft vs remote listings per language, returns only changed fields.
 - **Hand publish**: `POST /apps/:id/listings/mark-published` (`ListingsService.markPublished`) is the way out for apps with no store API (link import, local apps): no provider call, but the same `commitPublished` tail as a real publish - history rows, `listing_published` event with `meta.manual = true`, remote rows brought up to date (created when missing, so the next diff is measured against what the user pasted), drafts clean. 400 for API-connected stores - they use `/publish`.
 - **Underlying data**: `listingHistory` table tracks `oldValue`/`newValue` per field per language on publish.
