@@ -406,7 +406,7 @@ const LISTING_FIELDS = [
 ] as const;
 
 /** One pending text next to the one in the store, for whoever approves it. */
-interface PendingTextDiff {
+export interface PendingTextDiff {
 	field: string;
 	newValue: string | null;
 	oldValue: string | null;
@@ -473,9 +473,15 @@ export class PublishingService {
 					}
 				}
 				return {
-					diffs: (diffsByLang.get(draft.language) ?? []).map(
-						(diff): PendingTextDiff => ({ ...diff, source: "listing" }),
-					),
+					diffs: (diffsByLang.get(draft.language) ?? [])
+						// Only what a publish sends: it leaves a field without a draft
+						// text alone, and the App Store has no video address.
+						.filter(
+							(diff) =>
+								diff.newValue !== null &&
+								!(diff.field === "videoUrl" && app.store.type === "app_store"),
+						)
+						.map((diff): PendingTextDiff => ({ ...diff, source: "listing" })),
 					fields: changedFields,
 					language: draft.language,
 				};
