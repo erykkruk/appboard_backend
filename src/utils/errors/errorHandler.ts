@@ -1,4 +1,4 @@
-import Elysia from "elysia";
+import Elysia, { ValidationError } from "elysia";
 import config from "@/config";
 import { ErrorLogService } from "@/modules/system/error-log.service";
 import { createLogger } from "@/utils/logger";
@@ -10,12 +10,43 @@ const isProd = config.NODE_ENV === "production";
 // Client aborts and route-miss noise aren't worth persisting to the DB.
 const NON_PERSISTED_CODES = new Set(["NOT_FOUND", "PARSE"]);
 
+/** Names of the properties a schema declares, at any depth. */
+function declaredFields(
+	schema: unknown,
+	names = new Set<string>(),
+): Set<string> {
+	if (!schema || typeof schema !== "object") return names;
+	const { properties } = schema as { properties?: object };
+	for (const name of Object.keys(properties ?? {})) names.add(name);
+	for (const child of Object.values(schema)) declaredFields(child, names);
+	return names;
+}
+
+/**
+ * Part of the request, path of the field and what was expected, e.g.
+ * "Invalid body at /items/0/title: Expected string". Never the received value;
+ * a key the schema does not declare is the sender's own text and reads "*".
+ */
+function describeValidationError(error: ValidationError): string {
+	const part = `Invalid ${error.type}`;
+	const issue = error.valueError;
+	// Only TypeBox issues have a schema; their message is built from it alone.
+	if (!issue?.schema) return part;
+	const { validator } = error as { validator: { schema?: unknown } };
+	const fields = declaredFields(validator.schema ?? validator);
+	const path = issue.path.replace(/[^/]+/g, (key) =>
+		fields.has(key) || /^\d{1,4}$/.test(key) ? key : "*",
+	);
+	return `${part}${path ? ` at ${path}` : ""}: ${issue.message}`;
+}
+
 /**
  * Pull a human-readable message out of whatever was thrown. buildError() throws
  * an Elysia status object whose message lives in `.response.data.info`; native
- * errors use `.message`; everything else falls back to a JSON snapshot.
+ * errors use `.message`; everything else falls back to its type and key names.
  */
 function extractErrorMessage(error: unknown): string {
+	if (error instanceof ValidationError) return describeValidationError(error);
 	if (error instanceof Error && error.message) return error.message;
 	const err = error as Record<string, unknown> | null;
 	const response = err?.response as
@@ -24,11 +55,9 @@ function extractErrorMessage(error: unknown): string {
 	if (response?.data?.info) return response.data.info;
 	if (response?.code) return response.code;
 	if (typeof err?.message === "string") return err.message;
-	try {
-		return JSON.stringify(error).slice(0, 500);
-	} catch {
-		return String(error);
-	}
+	// Names only: the values of an unknown object can be anything.
+	const keys = Object.keys(Object(error)).slice(0, 20).join(", ");
+	return `Unknown ${typeof error}${keys ? ` with ${keys}` : ""}`;
 }
 
 export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
@@ -44,19 +73,32 @@ export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 			path = undefined;
 		}
 
+		// Set by the auth guard; absent on public routes and without a session.
+		const { userId, workspaceId } = ctx as {
+			userId?: string | null;
+			workspaceId?: string | null;
+		};
+
 		// Persist any >= 400 (except NOT_FOUND/PARSE noise) to our DB so failures
 		// are visible without SSH. Fire-and-forget + secret-scrubbed in the service.
 		const persist = (statusCode: number, errCode: string) => {
 			if (NON_PERSISTED_CODES.has(String(code)) || statusCode < 400) return;
-			ErrorLogService.record({
-				code: errCode,
-				context: { elysiaCode: code },
-				level: statusCode >= 500 ? "error" : "warn",
-				message: extractErrorMessage(error),
-				method,
-				path,
-				statusCode,
-			});
+			try {
+				ErrorLogService.record({
+					code: errCode,
+					context: { elysiaCode: code },
+					level: statusCode >= 500 ? "error" : "warn",
+					message: extractErrorMessage(error),
+					method,
+					path,
+					statusCode,
+					userId,
+					workspaceId,
+				});
+			} catch (err) {
+				// Logging must never replace the answer to the client.
+				log.warn({ err }, "Failed to record error log");
+			}
 		};
 
 		switch (code) {
