@@ -38,6 +38,28 @@ function shouldRetry(status: number, isReplayable: boolean): boolean {
 	return isReplayable && isRetryableStatus(status);
 }
 
+/**
+ * The library keeps the status of an error only when the body is Apple's JSON.
+ * A gateway in front of the API answers with a page or a bare text instead, so
+ * bring that into the same shape: the status decides what happens next.
+ */
+async function asAscError(response: Response): Promise<Response> {
+	const { headers, status, statusText } = response;
+	const body = await response.text();
+	try {
+		if (Array.isArray(JSON.parse(body)?.errors))
+			return new Response(body, { headers, status, statusText });
+	} catch {
+		// Not JSON: described by its status below.
+	}
+	const title = `App Store Connect answered ${status} ${statusText}`.trim();
+	// The library compares the content type literally.
+	return new Response(
+		JSON.stringify({ errors: [{ status: String(status), title }] }),
+		{ headers: { "content-type": "application/json" }, status, statusText },
+	);
+}
+
 export type AscFetch = (
 	url: string,
 	options?: RequestInit,
@@ -65,6 +87,7 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 		const method = (options?.method ?? "GET").toUpperCase();
 		const isReplayable = REPLAYABLE_METHODS.has(method);
 		let refreshedToken = false;
+		let mayBeApplied = false;
 
 		for (let attempt = 1; ; attempt++) {
 			const requestOptions: RequestInit = { ...options };
@@ -87,6 +110,7 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 				// A POST that never got a response may still have been applied by
 				// Apple, so only replay it when the verb is safe to repeat.
 				if (!isReplayable || attempt >= MAX_ATTEMPTS) throw err;
+				mayBeApplied = true;
 				const delay = computeBackoffMs(attempt);
 				log.warn({ attempt, delay, err, url }, "Network error, retrying");
 				await sleep(delay);
@@ -106,8 +130,12 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 				!shouldRetry(response.status, isReplayable) ||
 				attempt >= MAX_ATTEMPTS
 			) {
-				return response;
+				// The attempt that was not answered had removed it already.
+				if (method === "DELETE" && response.status === 404 && mayBeApplied)
+					return new Response(null, { status: 204 });
+				return isAscRequest && !response.ok ? asAscError(response) : response;
 			}
+			mayBeApplied ||= response.status >= 500;
 
 			const delay = nextDelayMs(attempt, response.headers.get("retry-after"));
 			log.warn(

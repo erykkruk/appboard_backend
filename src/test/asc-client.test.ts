@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader } from "jose";
+import { extractAscError, isAscOutage } from "@/providers/app-store/asc-errors";
 import { ASC_URL_BASE, createAscFetch } from "@/providers/app-store/asc-fetch";
 import {
 	clearAscTokenCache,
 	getAscToken,
 	invalidateAscToken,
 } from "@/providers/app-store/asc-token";
+import { createAppStoreClient } from "@/providers/app-store/client";
 import type { AppStoreApiCredentials } from "@/providers/app-store/types";
 
 const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -236,5 +238,41 @@ describe("App Store Connect fetch", () => {
 
 		expect(response.status).toBe(201);
 		expect(call).toBe(2);
+	});
+
+	it("takes a 404 for a delete whose first attempt was applied unanswered", async () => {
+		const answers = (statuses: number[]) => {
+			globalThis.fetch = (async () =>
+				jsonResponse(statuses.shift() ?? 500, {
+					"retry-after": "0",
+				})) as unknown as typeof fetch;
+			return createAscFetch(CREDENTIALS)(
+				`${ASC_URL_BASE}/v1/appScreenshots/1`,
+				{
+					method: "DELETE",
+				},
+			);
+		};
+
+		expect((await answers([503, 404])).status).toBe(204);
+		expect((await answers([429, 404])).status).toBe(404);
+		expect((await answers([404])).status).toBe(404);
+	});
+
+	it("keeps the status of an answer that is not Apple's JSON", async () => {
+		globalThis.fetch = (async () =>
+			new Response("upstream connect error", {
+				headers: { "retry-after": "0" },
+				status: 503,
+				statusText: "Service Unavailable",
+			})) as unknown as typeof fetch;
+		const client = await createAppStoreClient(CREDENTIALS);
+
+		const err = await client.readAll("apps").catch((e: unknown) => e);
+
+		expect(isAscOutage(err)).toBe(true);
+		expect(extractAscError(err)).toBe(
+			"App Store Connect answered 503 Service Unavailable",
+		);
 	});
 });

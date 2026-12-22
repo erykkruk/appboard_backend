@@ -759,7 +759,7 @@ export class AppStoreProvider implements StoreProvider {
 						"Updated appInfoLocalization",
 					);
 				} catch (err) {
-					unavailable = isAscOutage(err);
+					unavailable = isAscOutage(err, { write: true });
 					const fields = Object.keys(infoAttributes);
 					log.warn(
 						{ appId, err, fields, language },
@@ -786,11 +786,13 @@ export class AppStoreProvider implements StoreProvider {
 
 			if (Object.keys(versionAttributes).length > 0) {
 				const fields = Object.keys(versionAttributes);
+				let writing = false;
 				try {
 					const versionLocId = await this.editableVersionLocalizationId(
 						appId,
 						language,
 					);
+					writing = true;
 					await update(
 						{ id: versionLocId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionAttributes },
@@ -801,7 +803,7 @@ export class AppStoreProvider implements StoreProvider {
 						"Updated appStoreVersionLocalization",
 					);
 				} catch (err) {
-					unavailable ||= isAscOutage(err);
+					unavailable ||= isAscOutage(err, { write: writing });
 					log.warn(
 						{ appId, err, fields, language },
 						"App Store Connect refused the appStoreVersionLocalization update",
@@ -814,7 +816,7 @@ export class AppStoreProvider implements StoreProvider {
 				buildError("storeApiError", {
 					info: refused.join("; "),
 					saved,
-					unavailable,
+					unavailable: unavailable && saved.length === 0,
 				});
 			}
 		} catch (err) {

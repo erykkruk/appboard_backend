@@ -999,7 +999,12 @@ describe("App Store Connect errors", () => {
 		expect(isAscOutage(withBody({ status: "429" }))).toBe(true);
 		expect(isAscOutage(withBody({ status: "503" }))).toBe(true);
 		expect(isAscOutage(network)).toBe(true);
-		expect(isAscOutage(new Error("<html>502 Bad Gateway</html>"))).toBe(true);
+		expect(isAscOutage(withBody({ status: "503" }), { write: true })).toBe(
+			false,
+		);
+		expect(isAscOutage(withBody({ status: "429" }), { write: true })).toBe(
+			true,
+		);
 		expect(isAscOutage(withBody({ status: "409" }))).toBe(false);
 		expect(isAscOutage(signing)).toBe(false);
 		expect(isAscOutage(new Error("No localization found"))).toBe(false);

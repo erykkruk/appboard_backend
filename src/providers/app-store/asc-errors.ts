@@ -1,3 +1,5 @@
+import { errorMessage } from "@/utils/errors";
+
 interface AscApiError {
 	code?: string;
 	detail?: string;
@@ -47,18 +49,25 @@ export const MAX_ASC_OUTAGES = 2;
 /**
  * True when App Store Connect did not judge the request at all: throttled, down
  * or unreachable. The next request would most likely end the same way.
+ *
+ * `write` is for a PATCH: it is not repeated after a server error, so that
+ * answer cost no waiting and may be about this one resource only.
  */
-export function isAscOutage(err: unknown): boolean {
+export function isAscOutage(
+	err: unknown,
+	{ write = false }: { write?: boolean } = {},
+): boolean {
 	const [first] = ascErrors(err);
 	if (first) {
 		const status = Number(first.status);
-		return status === 429 || status >= 500;
+		return status === 429 || (!write && status >= 500);
 	}
-	if (!(err instanceof Error)) return false;
-	// A failed connection carries a system code (ERR_* is the key signing), a
-	// gateway in front of the API answers with an HTML page or with nothing.
-	if ("code" in err) return !String(err.code).startsWith("ERR_");
-	return /^\s*(<|$)/.test(err.message);
+	// A failed connection carries a system code (ERR_* is the key signing).
+	return (
+		err instanceof Error &&
+		"code" in err &&
+		!String(err.code).startsWith("ERR_")
+	);
 }
 
 export function extractAscError(err: unknown): string {
@@ -77,5 +86,5 @@ export function extractAscError(err: unknown): string {
 			.join("; ");
 	}
 
-	return err instanceof Error ? err.message : String(err);
+	return errorMessage(err);
 }
