@@ -32,7 +32,7 @@ import type {
 } from "@/providers/store-provider";
 import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
-import { extractAscError } from "./asc-errors";
+import { extractAscError, isAscOutage } from "./asc-errors";
 import { uploadAndCommitAsset } from "./asc-upload";
 import { createAppStoreClient } from "./client";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
@@ -424,12 +424,33 @@ export const EDITABLE_VERSION_STATES = [
 	"INVALID_BINARY",
 ];
 
+/** Listing fields that App Store Connect keeps in the app info... */
+const APP_INFO_FIELDS = ["title", "shortDesc", "privacyUrl"] as const;
+/** ...and in the version. The two are saved by separate requests. */
+const VERSION_FIELDS = [
+	"fullDesc",
+	"keywords",
+	"whatsNew",
+	"promoText",
+	"marketingUrl",
+	"supportUrl",
+] as const;
+
+function definedFields(
+	data: ListingUpdateData,
+	fields: readonly (keyof ListingUpdateData)[],
+): (keyof ListingUpdateData)[] {
+	return fields.filter((field) => data[field] !== undefined);
+}
+
 /**
- * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`.
- * Apple still returns both, so prefer the new field and fall back to the old.
+ * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`
+ * on a version and `state` on an app info. Apple still returns both, so prefer
+ * the new field and fall back to the old.
  */
 export function versionState(version: ApiResource): string | undefined {
 	return (version.attributes.appVersionState ??
+		version.attributes.state ??
 		version.attributes.appStoreState) as string | undefined;
 }
 
@@ -709,8 +730,11 @@ export class AppStoreProvider implements StoreProvider {
 				);
 			}
 
-			// One refused part does not stop the other, but the caller must know.
+			// One refused part does not stop the other, but the caller must know
+			// both: what was refused and what is in the store already.
 			const refused: string[] = [];
+			const saved: (keyof ListingUpdateData)[] = [];
+			let unavailable = false;
 
 			// Update appInfoLocalization (title, subtitle, privacyUrl)
 			const infoAttributes: Record<string, unknown> = {};
@@ -729,11 +753,13 @@ export class AppStoreProvider implements StoreProvider {
 						},
 						{ attributes: infoAttributes },
 					);
+					saved.push(...definedFields(data, APP_INFO_FIELDS));
 					log.info(
 						{ appId, fields: Object.keys(infoAttributes), language },
 						"Updated appInfoLocalization",
 					);
 				} catch (err) {
+					unavailable = isAscOutage(err);
 					const fields = Object.keys(infoAttributes);
 					log.warn(
 						{ appId, err, fields, language },
@@ -769,11 +795,13 @@ export class AppStoreProvider implements StoreProvider {
 						{ id: versionLocId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionAttributes },
 					);
+					saved.push(...definedFields(data, VERSION_FIELDS));
 					log.info(
 						{ appId, fields, language },
 						"Updated appStoreVersionLocalization",
 					);
 				} catch (err) {
+					unavailable ||= isAscOutage(err);
 					log.warn(
 						{ appId, err, fields, language },
 						"App Store Connect refused the appStoreVersionLocalization update",
@@ -782,13 +810,23 @@ export class AppStoreProvider implements StoreProvider {
 				}
 			}
 
-			if (refused.length > 0) throw new Error(refused.join("; "));
+			if (refused.length > 0) {
+				buildError("storeApiError", {
+					info: refused.join("; "),
+					saved,
+					unavailable,
+				});
+			}
 		} catch (err) {
 			log.error(
 				{ appId, err, language },
 				"Failed to update listing in App Store Connect",
 			);
-			buildError("storeApiError", { info: extractAscError(err) });
+			if (!(err instanceof Error)) throw err;
+			buildError("storeApiError", {
+				info: extractAscError(err),
+				unavailable: isAscOutage(err),
+			});
 		}
 	}
 

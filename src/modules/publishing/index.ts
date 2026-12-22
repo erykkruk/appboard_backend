@@ -2,6 +2,8 @@ import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
+import { extractAscError } from "@/providers/app-store/asc-errors";
+import { buildError, errorMessage } from "@/utils/errors";
 import { PublishingService } from "./publishing.service";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
@@ -44,6 +46,17 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 	} catch {
 		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
 	}
+}
+
+/**
+ * A 200 means that every change is in the store. The accepted languages are
+ * already recorded, so a second try sends only what was refused.
+ */
+function refusalsAsError<T extends { errors?: string[] }>(result: T): T {
+	if (result.errors?.length) {
+		buildError("storeApiError", { info: result.errors.join("; ") });
+	}
+	return result;
 }
 
 export const publishingController = new Elysia({ prefix: "/apps" })
@@ -551,6 +564,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 				error?: string;
 				targetLanguage: string;
 			}[] = [];
+			let firstError: unknown;
 			for (const target of targets) {
 				if (!target || target === body.sourceLanguage) continue;
 				try {
@@ -564,12 +578,25 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 					);
 					results.push({ copied: result.copied, targetLanguage: target });
 				} catch (err) {
+					firstError ??= err;
 					results.push({
 						copied: 0,
-						error: err instanceof Error ? err.message : String(err),
+						error:
+							err instanceof Error ? extractAscError(err) : errorMessage(err),
 						targetLanguage: target,
 					});
 				}
+			}
+
+			// Nothing worked for any language: that is an error, not "copied 0".
+			if (results.length > 0 && results.every((r) => r.error)) {
+				const sameReason = new Set(results.map((r) => r.error)).size === 1;
+				if (sameReason && !(firstError instanceof Error)) throw firstError;
+				buildError("storeApiError", {
+					info: results
+						.map((r) => `${r.targetLanguage}: ${r.error}`)
+						.join("; "),
+				});
 			}
 
 			const copied = results.reduce((sum, r) => sum + r.copied, 0);
@@ -796,15 +823,17 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		"/:appId/publishing/versions/:versionId/publish-localizations",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishVersionLocalizations(
-				params.appId,
-				params.versionId,
+			return refusalsAsError(
+				await PublishingService.publishVersionLocalizations(
+					params.appId,
+					params.versionId,
+				),
 			);
 		},
 		{
 			detail: {
 				description:
-					"Push dirty version localization drafts to App Store Connect",
+					"Push dirty version localization drafts to App Store Connect; answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: t.Object({
@@ -817,12 +846,14 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		"/:appId/publishing/publish-localizations",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishAllDirtyLocalizations(params.appId);
+			return refusalsAsError(
+				await PublishingService.publishAllDirtyLocalizations(params.appId),
+			);
 		},
 		{
 			detail: {
 				description:
-					"Push ALL dirty version localizations (every version) to App Store Connect",
+					"Push ALL pending texts (listing drafts and every editable version) to App Store Connect; answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: appIdParams,

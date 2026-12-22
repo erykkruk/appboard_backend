@@ -35,6 +35,13 @@ export function buildError(type: keyof typeof errors, data?: ErrorData): never {
 	throw status(error.status, { code: error.code, data });
 }
 
+/** The `data` that buildError() was called with, or nothing for other errors. */
+export function errorData(error: unknown): ErrorData {
+	const response = (error as { response?: { data?: ErrorData } } | null)
+		?.response;
+	return response?.data ?? {};
+}
+
 /**
  * Pull a human-readable message out of whatever was thrown. buildError() throws
  * an Elysia status object whose message lives in `.response.data.info`; native
