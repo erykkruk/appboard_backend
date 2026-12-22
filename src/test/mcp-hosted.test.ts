@@ -174,6 +174,40 @@ describe("POST /mcp", () => {
 		expect(live.title).toBe("Test App");
 	});
 
+	it("gives back the unpublished text of a person it replaces", async () => {
+		// Nobody's text was waiting here before: the test above saved it.
+		const { first } = await callTool(full, "listings_update_draft", {
+			appId,
+			language: "en-US",
+			shortDesc: "Lists for families",
+			title: "Test App: Lists",
+		});
+		expect(JSON.parse(first).replacedDraft).toEqual({
+			shortDesc: "Shared lists for the whole family",
+			title: "Test App: Shared Family Lists!!",
+		});
+		// The store text itself is not lost, so it is not worth a mention.
+		const again = await callTool(full, "listings_update_draft", {
+			appId,
+			language: "en-US",
+			shortDesc: "Lists for the family",
+		});
+		expect(JSON.parse(again.first).replacedDraft).toBeUndefined();
+	});
+
+	it("warns when an old draft comes back with the saved field", async () => {
+		await db
+			.update(listings)
+			.set({ isDirty: false })
+			.where(and(eq(listings.appId, appId), eq(listings.source, "draft")));
+		const { first } = await callTool(drafts, "listings_update_draft", {
+			appId,
+			language: "en-US",
+			shortDesc: "Lists for everyone",
+		});
+		expect(JSON.parse(first).alsoPending).toEqual(["title"]);
+	});
+
 	it("hands publishing over to a person when the key prepares drafts", async () => {
 		const publish = await callTool(drafts, "publishing_publish", { appId });
 		expect(publish.isError).toBe(false);
@@ -256,8 +290,16 @@ describe("POST /mcp", () => {
 		const authorization = `Bearer ${drafts}`;
 		expect((await post({ authorization }, "{ not json")).status).toBe(400);
 		expect((await post({ authorization }, "")).status).toBe(400);
+		expect((await post({ authorization }, `[${LIST_TOOLS}]`)).status).toBe(400);
 		const huge = "x".repeat(10 * 1024 * 1024 + 1);
 		expect((await post({ authorization }, huge)).status).toBe(413);
+		// Sent in chunks, so without a length in the headers.
+		const chunked = await fetch(url, {
+			body: new Blob([huge]).stream(),
+			headers: { authorization, "content-type": "application/json" },
+			method: "POST",
+		});
+		expect(chunked.status).toBe(413);
 	});
 
 	it("tells other methods, and a person with a browser, what this is", async () => {

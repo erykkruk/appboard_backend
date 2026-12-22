@@ -7,6 +7,23 @@ import type { StorePlatform } from "@/modules/ai/ai.prompts";
  * to get the rest.
  */
 
+/**
+ * Characters a person does not see and a model does: control characters, line
+ * breaks JSON leaves alone, text direction marks and invisible tags.
+ */
+const HIDDEN =
+	/[\u0080-\u009f\u2028-\u202e\u2066-\u2069]|\udb40[\udc00-\udc7f]/g;
+
+/** JSON in which every character of a stranger's text can be seen. */
+export function toJson(value: unknown): string {
+	return JSON.stringify(value ?? null).replace(HIDDEN, (hidden) =>
+		Array.from(
+			{ length: hidden.length },
+			(_, i) => `\\u${hidden.charCodeAt(i).toString(16).padStart(4, "0")}`,
+		).join(""),
+	);
+}
+
 /** A long text shortened to `max`, with its full length so nothing looks lost. */
 export function cut(text: string, max: number): string;
 export function cut(
@@ -84,8 +101,8 @@ export function changedPart(
 	const from = Math.max(0, start - CHANGE_CONTEXT);
 	const part = (text: string) => {
 		const to = Math.min(text.length, text.length - end + CHANGE_CONTEXT);
-		const shown = text.slice(from, to);
-		return `${from > 0 ? "..." : ""}${cut(shown, max)}${to < text.length ? "..." : ""}`;
+		const stop = Math.min(to, from + max);
+		return `${from > 0 ? "..." : ""}${text.slice(from, stop)}${stop < text.length ? "..." : ""} [${text.length} characters in all]`;
 	};
 	return {
 		new: newText === null ? null : part(after),

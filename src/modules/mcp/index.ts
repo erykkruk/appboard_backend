@@ -28,6 +28,47 @@ function refuse(
 	);
 }
 
+/** The message in the body, or the refusal when it is not a single one. */
+async function readMessage(
+	request: Request,
+): Promise<{ message: unknown } | { refusal: Response }> {
+	// Counted while reading: a chunked body comes without a length.
+	const chunks: Uint8Array[] = [];
+	const reader = request.body?.getReader();
+	let size = 0;
+	for (
+		let part = await reader?.read();
+		part?.value;
+		part = await reader?.read()
+	) {
+		size += part.value.byteLength;
+		if (size > MAX_BODY_BYTES) {
+			await reader?.cancel();
+			return {
+				refusal: refuse(413, "PAYLOAD_TOO_LARGE", "The request is too large."),
+			};
+		}
+		chunks.push(part.value);
+	}
+
+	let message: unknown;
+	try {
+		message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	} catch {
+		return {
+			refusal: refuse(400, "BAD_REQUEST", "The request body is not JSON."),
+		};
+	}
+	// MCP has no batches since 2025-06-18, and the transport would answer all
+	// messages of one at the same time.
+	if (Array.isArray(message)) {
+		return {
+			refusal: refuse(400, "BAD_REQUEST", "Send one message per request."),
+		};
+	}
+	return { message };
+}
+
 /** The key of a valid `Authorization: Bearer` header, or null. */
 async function validKey(request: Request): Promise<string | null> {
 	const [, key] =
@@ -55,9 +96,8 @@ export function mcpController(api: ApiHandler) {
 						{ "WWW-Authenticate": "Bearer" },
 					);
 				}
-				if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) {
-					return refuse(413, "PAYLOAD_TOO_LARGE", "The request is too large.");
-				}
+				const body = await readMessage(request);
+				if ("refusal" in body) return body.refusal;
 
 				const server = buildMcpServer({
 					client: createClient(
@@ -77,7 +117,7 @@ export function mcpController(api: ApiHandler) {
 					sessionIdGenerator: undefined,
 				});
 				await server.connect(transport);
-				return transport.handleRequest(request);
+				return transport.handleRequest(request, { parsedBody: body.message });
 			},
 			{ detail: { hide: true }, parse: "none" },
 		)

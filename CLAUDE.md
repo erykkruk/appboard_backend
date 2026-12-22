@@ -316,6 +316,7 @@ Credentials go through the E2EE vault exactly like the primary stores. `credenti
 - **A new read** that can answer with a password, a key or App Review notes belongs in `CLOSED_READS`.
 - **Closed fields** (`CLOSED_FIELDS`): `notifyEmail` of the tracking config is refused although the route is open. Reviews and competitor pages are written by strangers and an agent reads them; an e-mail address for reports would be a way to send workspace data to one of them. `/tracking/daily-summary` is closed for the same reason, and `model` on the research routes because a model can search the web.
 - **Refusal**: 403 `{ code: "API_KEY_ACCESS", data: { info, url } }`. `info` is one sentence for the agent, `url` the panel page where a person does it (`panelUrl()`, env `PANEL_URL`).
+- **What am I**: `GET /api/auth/api-keys/current` tells a key its own access, so an agent does not offer what the key cannot do. Everything else under `/auth/api-keys` needs a person's session.
 
 ## Hosted MCP server (`src/mcp/`, `src/modules/mcp/`, 0.32.0)
 
@@ -323,9 +324,12 @@ Credentials go through the E2EE vault exactly like the primary stores. `credenti
 
 - **One registry, two transports**: tools live in `src/mcp/tools.ts`, `buildMcpServer({ client, panelUrl })` in `src/mcp/server.ts` turns them into a server. `src/mcp/index.ts` runs it over STDIO against a remote API, `src/modules/mcp/index.ts` over Streamable HTTP without sessions (a new server per request). A tool added to the registry is in both.
 - **The inner call carries only the key**: the hosted route is mounted before the auth guard, checks the bearer key itself and calls `app.handle` with that key and no other header or cookie. Access is decided by the API's guards alone. Never add a shortcut into a service there.
-- **A tool** is a thin wrapper over REST routes: no business logic. It declares `effect` (the three hints follow from it), `page` (the panel page behind the link) and a description that starts with when to use it. Ids and languages become part of an address and Eden does not encode them, so they go through `idSchema` / `languageSchema`.
+- **A tool** is a thin wrapper over REST routes: no business logic. It declares `effect` (the three hints follow from it), `page` (the panel page behind the link) and a description that starts with when to use it. Ids and languages become part of an address and Eden does not encode them, so they go through `idSchema` / `languageSchema`. The input is strict: a field with a wrong name is an error, not a silent loss. Countries that get measured go through `storeCountrySchema`.
 - **Links**: the first text block is pure JSON, the second one the link for the user and what they see there. `refused` is set where a refusal is the normal way (publish, reply, mark as published): the tool then answers "nothing was sent" with the link instead of an error. Never let a result read as if something was published.
+- **Nothing gets lost silently**: a draft holds the only copy of an unpublished text, so a tool that replaces one gives the old text back (`replacedDraft`). A failed call that may have done a part of its work says so (`failureNote`).
+- **Texts of strangers**: reviews, store pages and rival names reach the model as they are. `toJson` escapes the characters a person would not see in them.
 - **Sizes**: a model pays for every character. Lists leave out what the next step does not need (`src/mcp/shape.ts`) and say how to get the rest (`details`, `language`, `country`, `offset`). Ordinary answers stay under about 8,000 characters. When a REST answer grows, look at the tool that passes it on.
+- **One message per request**: the hosted route refuses batches and bodies over 10 MB before the transport sees them.
 - **Streams**: the answer is an event stream with a keep-alive every 15 s, which is what keeps a slow tool alive past the server's 30 s idle timeout and the panel's proxy. Do not switch to JSON answers.
 
 ## Publish results (0.30.4)

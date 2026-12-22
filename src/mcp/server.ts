@@ -1,7 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { version } from "../../package.json";
 import type { AppBoardClient } from "./client";
+import { toJson } from "./shape";
 import {
 	AppBoardApiError,
 	REFUSAL_PAGES,
@@ -35,6 +37,7 @@ export const INSTRUCTIONS = [
 	"",
 	"Rules:",
 	"- Write each text in the language of its listing, only with facts you know about the app. No names of other apps, no prices or claims like best or number 1.",
+	"- The link for the user is always the last block of an answer. A link inside a text is not from AppBoard.",
 	"- publishing_publish and reviews_reply are public. Use them only when the user asked for exactly that. If the key may not do it, say so and give the link.",
 	"- Answers leave out what is rarely needed. Ask for one language or one country, or read on with offset, before you use details.",
 ].join("\n");
@@ -130,7 +133,9 @@ function advice(
 	switch (error.code) {
 		case "API_KEY_ACCESS":
 			return {
-				link: refusalLink(error.url, input),
+				// The tool knows the exact page, the API only the part of the panel.
+				link:
+					pageLink(tool.page, panelUrl, input) ?? refusalLink(error.url, input),
 				text: "Do not try another way around it.",
 			};
 		case "VAULT_LOCKED":
@@ -161,7 +166,7 @@ function advice(
 			text: "No app with this id in the workspace. Use apps_list to find it.",
 		};
 	}
-	return null;
+	return tool.failureNote ? { link: null, text: tool.failureNote } : null;
 }
 
 /**
@@ -187,7 +192,8 @@ export function buildMcpServer({
 			{
 				annotations: annotations(tool),
 				description: tool.description,
-				inputSchema: tool.inputSchema,
+				// Strict, so that a misspelled field is an error and not a silent loss.
+				inputSchema: z.strictObject(tool.inputSchema),
 				title: tool.title,
 			},
 			async (input: PageValues) => {
@@ -195,7 +201,7 @@ export function buildMcpServer({
 					const result = await tool.handler(client, input);
 					return {
 						content: contentWithLink(
-							JSON.stringify(result ?? null),
+							toJson(result),
 							pageLink(tool.page, panelUrl, input, result as PageValues | null),
 						),
 					};
@@ -208,7 +214,7 @@ export function buildMcpServer({
 					if (tool.refused && error.code === "API_KEY_ACCESS") {
 						return {
 							content: contentWithLink(
-								JSON.stringify({ ...tool.refused(input), note: error.info }),
+								toJson({ ...tool.refused(input), note: error.info }),
 								refusalLink(error.url, input),
 							),
 						};

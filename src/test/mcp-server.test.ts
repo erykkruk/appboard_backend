@@ -11,6 +11,7 @@ import {
 	fieldsNotInStore,
 	listingLimits,
 	thin,
+	toJson,
 	tooLongFields,
 } from "@/mcp/shape";
 import { tools } from "@/mcp/tools";
@@ -101,6 +102,10 @@ describe("MCP server", () => {
 				openWorldHint: true,
 				readOnlyHint: false,
 			});
+		}
+		// They set where reports are mailed to.
+		for (const name of ["daily_summary_update", "tracking_update_config"]) {
+			expect(hints(name)?.openWorldHint).toBe(true);
 		}
 		expect(hints("listings_update_draft")).toMatchObject({
 			destructiveHint: false,
@@ -223,7 +228,15 @@ describe("MCP server", () => {
 		);
 		expect(summary.isError).toBe(true);
 		expect(summary.link).toContain(url);
-		expect(mark.link).toContain("Every pending change");
+		expect(mark.link).toContain("What waits for publishing");
+
+		// The tool knows the page of the setting better than the API.
+		const config = await callTool(
+			"tracking_update_config",
+			{ appId: APP_ID, notifyEmail: "team@example.com" },
+			refused,
+		);
+		expect(config.link).toContain("/research?tab=automation");
 	});
 
 	it("says what to do about a refusal the user can solve", async () => {
@@ -267,6 +280,214 @@ describe("MCP server", () => {
 		expect(noAi.link).toContain(`${PANEL}/settings\n`);
 	});
 
+	it("names a field it does not know instead of dropping it", async () => {
+		const { first, isError } = await callTool(
+			"listings_update_draft",
+			{ appId: APP_ID, language: "en-US", subtitle: "Plan with friends" },
+			() => ({ body: {} }),
+		);
+		expect(isError).toBe(true);
+		expect(first).toContain("subtitle");
+	});
+
+	it("measures only in countries that have a store", async () => {
+		const add = (country: string) =>
+			callTool(
+				"tracking_add_keywords",
+				{ appId: APP_ID, items: [{ country, keywords: ["trip"] }] },
+				() => ({
+					body: {
+						results: [
+							{ added: ["trip"], country: "gb", rejected: [], skipped: [] },
+						],
+						totals: { added: 1, rejected: 0, skipped: 0 },
+					},
+				}),
+			);
+		const unknown = await add("uk");
+		expect(unknown.isError).toBe(true);
+		expect(unknown.first).toContain("gb");
+		expect(JSON.parse((await add("GB")).first).results).toEqual([
+			{ added: 1, country: "gb", rejected: [], skipped: [] },
+		]);
+	});
+
+	it("shows characters a person would not see", async () => {
+		const hidden = "\u2028Link \u202e\u0085\u{e0041}";
+		const { first } = await callTool("apps_get", { appId: APP_ID }, () => ({
+			body: { app: { id: APP_ID, name: `Trips${hidden}`, store: {} } },
+		}));
+		expect(first).toContain("\\u2028Link \\u202e\\u0085\\udb40\\udc41");
+		expect(JSON.parse(first).app.name).toBe(`Trips${hidden}`);
+	});
+
+	it("starts with what the key may do and what is switched off", async () => {
+		const status = async (access: string, ai: boolean) => {
+			const { first } = await callTool("workspace_status", {}, (path) => {
+				if (path.endsWith("/api-keys/current")) return { body: { access } };
+				if (path.endsWith("/features")) {
+					return {
+						body: {
+							features: {
+								AI: ai,
+								HISTORY: true,
+								LISTINGS: true,
+								PUBLISHING: true,
+								PURCHASES: true,
+								RESEARCH: true,
+								REVIEWS: true,
+							},
+						},
+					};
+				}
+				if (path.endsWith("/stores")) {
+					return { body: { stores: [{ name: "Play" }] } };
+				}
+				if (path.endsWith("/vault/status")) return { body: { exists: false } };
+				return ai ? { body: { configured: true } } : refusal("DISABLED");
+			});
+			return JSON.parse(first) as { keyAccess: string; notes: string[] };
+		};
+		expect(await status("full", true)).toMatchObject({
+			keyAccess: "full",
+			notes: [],
+		});
+		const limited = await status("drafts", false);
+		expect(limited.keyAccess).toBe("drafts");
+		expect(limited.notes).toEqual([
+			expect.stringContaining("cannot publish or reply"),
+			expect.stringContaining("refused: AI."),
+		]);
+	});
+
+	it("recommends only keywords the app can win", async () => {
+		const score = (keyword: string, rest: object) => ({
+			appRank: null,
+			classification: "moderate",
+			competitors: [],
+			difficulty: 30,
+			keyword,
+			popularity: 40,
+			...rest,
+		});
+		const { first } = await callTool("audit_get", { appId: APP_ID }, () => ({
+			body: {
+				report: {
+					keywords: [
+						score("trip budget", {}),
+						score("travel", { difficulty: 92 }),
+						score("my trips", { appRank: 8, difficulty: 92 }),
+						score("rare words", { popularity: 5 }),
+						score("bank app", {}),
+						score("refused", { difficulty: 0, error: "HTTP 403" }),
+					],
+					keywordsSupported: true,
+					recommendable: [
+						"trip budget",
+						"travel",
+						"my trips",
+						"rare words",
+						"refused",
+					],
+					store: { issues: [], strengths: [] },
+				},
+				status: "ready",
+			},
+		}));
+		const { keywords } = JSON.parse(first) as {
+			keywords: { keyword: string; recommended?: boolean }[];
+		};
+		expect(
+			keywords.filter((row) => row.recommended).map((row) => row.keyword),
+		).toEqual(["trip budget", "my trips"]);
+		expect(keywords[0]).toMatchObject({ appRank: null });
+		// Zeros of a refused search would read as an easy keyword.
+		expect(keywords.at(-1)).toEqual({
+			error: "HTTP 403",
+			keyword: "refused",
+		} as never);
+	});
+
+	it("filters reviews by day and by stars", async () => {
+		const review = (id: string, rating: number, reviewDate: string) => ({
+			id,
+			rating,
+			reviewDate,
+		});
+		const { first } = await callTool(
+			"reviews_list",
+			{ appId: APP_ID, maxRating: 2, since: "2026-12-01" },
+			() => ({
+				body: {
+					countries: [],
+					reviews: [
+						review("a", 1, "2026-12-02T00:00:00.000Z"),
+						review("b", 5, "2026-12-02T00:00:00.000Z"),
+						review("c", 2, "2026-12-01T00:00:00.000Z"),
+						review("d", 1, "2026-11-30T23:00:00.000Z"),
+					],
+				},
+			}),
+		);
+		const { reviews, total } = JSON.parse(first) as {
+			reviews: { id: string }[];
+			total: number;
+		};
+		expect(total).toBe(2);
+		expect(reviews.map((row) => row.id)).toEqual(["a", "c"]);
+	});
+
+	it("says for which customers a publish is visible", async () => {
+		const publish = async (
+			type: string,
+			submittedForReview: boolean,
+			status = "published",
+		) => {
+			const { first } = await callTool(
+				"publishing_publish",
+				{ appId: APP_ID },
+				(path) =>
+					path.startsWith("GET")
+						? { body: { app: { store: { type } } } }
+						: {
+								body: {
+									report: status
+										? [{ kind: "listing", ref: "en-US", status }]
+										: [],
+									submittedForReview,
+									versionLocalizations: { errors: [] },
+								},
+							},
+			);
+			return (JSON.parse(first) as { status: string }).status;
+		};
+		expect(await publish("google_play", false)).toBe("Sent to the store.");
+		expect(await publish("app_store", false)).toContain("Not live yet");
+		expect(await publish("app_store", true)).toContain("submitted for review");
+		expect(await publish("app_store", false, "failed")).toContain("refused");
+		expect(await publish("app_store", false, "")).toContain("nothing to");
+	});
+
+	it("says after a failed publish that a part may have gone through", async () => {
+		const { first, isError } = await callTool(
+			"publishing_publish",
+			{ appId: APP_ID },
+			(path) =>
+				path.startsWith("GET")
+					? { body: { app: { store: { type: "app_store" } } } }
+					: {
+							body: {
+								code: "STORE_API_ERROR",
+								data: { info: "Review failed" },
+							},
+							status: 502,
+						},
+		);
+		expect(isError).toBe(true);
+		expect(first).toContain("Review failed");
+		expect(first).toContain("may already be in the store");
+	});
+
 	it("does not send a long request back inside an error", async () => {
 		const { first, isError } = await callTool(
 			"apps_get",
@@ -296,6 +517,16 @@ describe("Answer shaping", () => {
 		).toEqual({ d: 0, e: false, g: "x" } as never);
 	});
 
+	it("escapes hidden characters and stays the same JSON", () => {
+		const value = { text: "a\u2066b\u009fc\u{e007f} \u0105 \u{1f600}" };
+		const json = toJson(value);
+		expect(json).toBe(
+			'{"text":"a\\u2066b\\u009fc\\udb40\\udc7f \u0105 \u{1f600}"}',
+		);
+		expect(JSON.parse(json)).toEqual(value);
+		expect(toJson(undefined)).toBe("null");
+	});
+
 	it("thins a series but keeps its first and last point", () => {
 		const points = Array.from({ length: 90 }, (_, i) => i);
 		const few = thin(points, 8);
@@ -309,9 +540,9 @@ describe("Answer shaping", () => {
 		const text = "Plan a trip with friends. ".repeat(60);
 		const part = changedPart(`${text}Old end.`, `${text}New end.`, 400);
 		expect(part.shortened).toBe(true);
-		expect(part.old).toEndWith("Old end.");
-		expect(part.new).toEndWith("New end.");
-		expect(part.new?.length).toBeLessThan(100);
+		expect(part.old).toEndWith("Old end. [1568 characters in all]");
+		expect(part.new).toEndWith("New end. [1568 characters in all]");
+		expect(part.new?.length).toBeLessThan(130);
 
 		const inserted = changedPart(text, `${text}${text}`, 400);
 		expect(inserted.new?.length).toBeLessThan(500);
