@@ -1,69 +1,49 @@
 # AppBoard MCP Server
 
-An [MCP](https://modelcontextprotocol.io) server that exposes the AppBoard ASO
-REST API as tools, so AI agents (Claude Code, Cursor, Codex) can drive App Store
-Optimization operations: list apps, edit and translate listings, generate ASO
-content, score keywords (popularity / difficulty / opportunity), manage reviews
-and purchases, and publish to the stores.
+An [MCP](https://modelcontextprotocol.io) server that lets an AI agent (Claude
+Code, Codex, Cursor and others) work on App Store and Google Play listings:
+audit them, research keywords, read reviews and rankings, and prepare new texts.
+What an agent writes is a draft. Its answers end with a link to the page where a
+person reads the changes and publishes them.
 
-It speaks **STDIO** transport and talks to a running AppBoard backend over HTTP,
-authenticating with a per-workspace API key.
+## Connect to the hosted server
 
-## 1. Create an API key
-
-The MCP server authenticates as a workspace using a bearer API key. Mint one from
-an authenticated session (the token is shown **once**):
+Create a key in the panel under Settings, AI agents, and use it here:
 
 ```bash
-curl -X POST http://localhost:6680/api/auth/api-keys \
-  -H "Content-Type: application/json" \
-  --cookie "<your session cookie>" \
-  -d '{ "name": "mcp-server" }'
-# => { "id": "...", "name": "mcp-server", "prefix": "ab_xxxxxx", "token": "ab_..." }
+claude mcp add --transport http appboard https://app.appboard.dev/mcp \
+  --header "Authorization: Bearer ab_your_key"
 ```
 
-Copy the `token` value (it starts with `ab_`). You can also create and revoke
-keys from the admin panel.
+Other clients need the same two values: the address
+`https://app.appboard.dev/mcp` (Streamable HTTP) and the header
+`Authorization: Bearer ab_...`. A self-hosted AppBoard serves the same endpoint
+at `<your panel>/mcp`.
 
-## 2. Configure the environment
+## The two kinds of keys
 
-| Variable           | Required | Default                  | Description                          |
-| ------------------ | -------- | ------------------------ | ------------------------------------ |
-| `APPBOARD_API_KEY` | yes      | —                        | Bearer API key (`ab_...`)            |
-| `APPBOARD_API_URL` | no       | `http://localhost:6680`  | Base URL of the running backend      |
+| Access   | What the agent can do |
+| -------- | --------------------- |
+| `drafts` | Read apps, texts, reviews, rankings and research, prepare drafts, track keywords. It cannot publish, reply to reviews, touch store connections or read settings. |
+| `full`   | Everything the panel can do in the workspace, publishing included. |
 
-```bash
-export APPBOARD_API_KEY="ab_your_token_here"
-export APPBOARD_API_URL="http://localhost:6680"
-```
+Use `drafts` unless the agent has to publish by itself. Every key belongs to one
+workspace, is shown once when you create it, and can be revoked in the panel.
+Treat it like a password.
 
-The server **fails fast** with a clear error if `APPBOARD_API_KEY` is missing.
+A publish or a reply with a `drafts` key is not an error: the tool answers that
+nothing was sent and gives the link where a person does it.
 
-### Remote (production) backend
+## Run it locally over STDIO
 
-The MCP server runs locally over STDIO, but it can drive any reachable
-backend. To work against the hosted instance, mint the key against production
-(`POST https://api.appboard.dev/api/auth/api-keys` with your panel session
-cookie, as in step 1) and point the URL at it:
+For a client that cannot use HTTP, or a backend that is not reachable from
+outside. The process runs on your machine and calls the backend's REST API.
 
-```bash
-export APPBOARD_API_KEY="ab_your_production_token"
-export APPBOARD_API_URL="https://api.appboard.dev"
-bun run mcp:server
-```
-
-Every call is then scoped to the workspace that owns the key. Treat the key
-like a password: anything the panel can do in that workspace, the key can do.
-
-## 3. Run it
-
-```bash
-bun run mcp:server
-```
-
-## 4. Wire it into an MCP client
-
-### Claude Code / Cursor (`mcp.json` / `claude_desktop_config.json`)
+| Variable             | Required | Default                     | Description                         |
+| -------------------- | -------- | --------------------------- | ----------------------------------- |
+| `APPBOARD_API_KEY`   | yes      |                             | API key (`ab_...`)                  |
+| `APPBOARD_API_URL`   | no       | `http://localhost:6680`     | Address of the backend              |
+| `APPBOARD_PANEL_URL` | no       | `https://app.appboard.dev`  | Address of the panel, for the links |
 
 ```json
 {
@@ -73,8 +53,9 @@ bun run mcp:server
       "args": ["run", "mcp:server"],
       "cwd": "/absolute/path/to/appboard_backend",
       "env": {
-        "APPBOARD_API_KEY": "ab_your_token_here",
-        "APPBOARD_API_URL": "http://localhost:6680"
+        "APPBOARD_API_KEY": "ab_your_key",
+        "APPBOARD_API_URL": "http://localhost:6680",
+        "APPBOARD_PANEL_URL": "http://localhost:6600"
       }
     }
   }
@@ -82,48 +63,61 @@ bun run mcp:server
 ```
 
 `cwd` must point at the backend directory so the `mcp:server` script resolves.
-For the hosted backend use `"APPBOARD_API_URL": "https://api.appboard.dev"`.
 
-## Exposed tools
+## Tools
 
-| Tool                             | What it does                                                      |
-| -------------------------------- | ---------------------------------------------------------------- |
-| `apps_list`                      | List apps in the workspace (filter by platform / store)          |
-| `apps_get`                       | Get one app by UUID                                              |
-| `listings_list`                  | List all localized listings for an app                          |
-| `listings_update_draft`          | Update a language's draft listing (auto-saved locally)          |
-| `listings_translate_from`        | Translate all fields from a source language (respects Do Not Translate) |
-| `ai_suggest_keywords`            | Suggest ASO keywords with AI                                    |
-| `ai_translate_localization`      | Translate localization fields with ASO context                  |
-| `ai_generate_release_notes`      | Generate release notes (What's New)                             |
-| `ai_generate_listing_field`      | Generate / rephrase a single listing field                      |
-| `reviews_list`                   | List reviews (filter by rating, language, reply, store, country; scope=group) |
-| `reviews_reply`                  | Reply to a review                                               |
-| `reviews_ratings_summary`        | Store ratings per store and country (star-only included), totals |
-| `research_keyword_scores`        | Score keywords: popularity, difficulty + tiers, opportunity, classification, download estimates |
-| `purchases_list`                 | List in-app purchases for an app                                |
-| `publishing_validate_screenshot` | Validate a screenshot's dimensions for a display type           |
-| `publishing_publish`             | Publish pending changes to the store (optionally submit for review) |
-| `stores_import_app`              | Add an app from a public store link (no credentials); `devices` marks Apple TV / Android TV |
-| `apps_update_devices`            | Set the form factors of an app record (`phone`, `tablet`, `tv`) |
-| `tracking_get_markets`           | Per-market rank overview: tracked / ranked / top 10 / top 50, median and average position, movement, failed lookups, last check |
-| `tracking_get_markets_history`   | Day-by-day history of the per-market overview (tracked, measured, ranked / top 10 / top 50 / median without the app name), 1-180 days |
-| `tracking_get_board`             | Tracker board for one market (positions, scores, movement, metadata gaps) |
-| `tracking_get_by_version`        | Positions of one market per store version (last / best per keyword, change vs previous version, listing text per version) |
-| `tracking_add_keywords`          | Track keywords in many markets in one call (`items: [{ country, keywords[] }]`) |
-| `tracking_star_keywords`         | Star / unstar tracked keywords as the team's own targets (`items: [{ country, keywords[] }]`, `starred`) |
-| `tracking_remove_keyword`        | Stop tracking a keyword (by `keywordId` or `country` + `keyword`) |
-| `tracking_run_check`             | Start a background rank check (throttled per store) |
-| `tracking_check_status`          | Status / progress / failures of the latest or a given rank check |
-| `tracking_update_config`         | Rank tracking, auto-research, digest email settings |
-| `daily_summary_get`              | Workspace daily summary email: on/off, recipient, schedule, last send |
-| `daily_summary_update`           | Turn the daily summary on/off or set its recipient (replaces per-app digests and research reports while on) |
-| `daily_summary_send_test`        | Send the daily summary now (test, does not count as today's) |
-| `research_runs_list`             | Saved research runs for an app |
-| `research_run_start`             | Run research for an app in one country and save it |
-| `store_performance_get`          | Google Play store listing acquisitions / visitors / conversion per month by traffic source, search term, campaign and country, from the Play bulk reports bucket |
+Changes: `-` = reads only, `AppBoard` = changes AppBoard and nothing outside,
+`store` = visible to customers.
 
-All operations are scoped to the workspace the API key belongs to.
+| Tool                             | What it does | Changes |
+| -------------------------------- | ------------ | ------- |
+| `workspace_status`               | Connected stores, vault, AI, and what does not work right now | - |
+| `apps_list`                      | Apps of the workspace (filter by platform / store) | - |
+| `apps_get`                       | One app | - |
+| `stores_import_app`              | Add an app from its public store link; `devices` marks Apple TV / Android TV | AppBoard |
+| `apps_update_devices`            | Set the form factors of an app (`phone`, `tablet`, `tv`) | AppBoard |
+| `audit_get`                      | Listing audit: score, problems, keywords. The first one is measured live and starts tracking keywords | AppBoard |
+| `audit_get_suggestions`          | Proposals for title, subtitle and keyword field | - |
+| `listings_list`                  | Listing texts of every language, or one language completely | - |
+| `listings_update_draft`          | Save texts of one language as a draft; names the ones that are too long | AppBoard |
+| `listings_translate_from`        | Translate one language into all others with AI, as drafts | AppBoard |
+| `changes_get`                    | Every text that waits for publishing, old and new | - |
+| `publishing_publish`             | Publish pending changes (optionally submit for review) | store |
+| `listings_mark_published`        | Record that the user pasted the drafts into the store by hand | AppBoard |
+| `history_list`                   | Published text changes | - |
+| `history_rollback`               | Bring back an earlier text as a draft | AppBoard |
+| `publishing_validate_screenshot` | Check the size of a screenshot for a display type | - |
+| `ai_suggest_keywords`            | Keyword ideas from the AI model | - |
+| `ai_translate_localization`      | Translate listing fields into one language | - |
+| `ai_generate_release_notes`      | Write release notes | - |
+| `ai_generate_listing_field`      | Write or rephrase one listing field | - |
+| `reviews_list`                   | Reviews, newest first (filter by rating, language, reply, store, country; `scope=group`) | - |
+| `reviews_ratings_summary`        | Star ratings per store and country | - |
+| `reviews_reply`                  | Reply to a review | store |
+| `research_keyword_scores`        | Popularity, difficulty, opportunity and download estimates of App Store keywords | - |
+| `research_runs_list`             | Saved research reports of an app | - |
+| `research_run_get`               | One research report | - |
+| `research_run_start`             | Run research for an app in one country and save it | AppBoard |
+| `tracking_get_markets`           | Positions by country | - |
+| `tracking_get_markets_history`   | Positions by country and day, 1-180 days | - |
+| `tracking_get_board`             | Positions, scores and leaders in one country | - |
+| `tracking_get_by_version`        | Positions of one country per store version | - |
+| `tracking_suggest_keywords`      | Keywords worth tracking in a country | - |
+| `tracking_add_keywords`          | Track keywords in many countries in one call | AppBoard |
+| `tracking_star_keywords`         | Star / unstar tracked keywords | AppBoard |
+| `tracking_remove_keyword`        | Stop tracking a keyword | AppBoard |
+| `tracking_run_check`             | Measure the positions now, in the background | AppBoard |
+| `tracking_check_status`          | Progress and failures of a rank check | - |
+| `tracking_update_config`         | Automatic rank checks, research and e-mail digest | AppBoard |
+| `daily_summary_get`              | Setting of the morning e-mail about all apps | - |
+| `daily_summary_update`           | Turn the morning e-mail on or off, set its recipient (`full` key) | AppBoard |
+| `daily_summary_send_test`        | Send the morning e-mail now (`full` key) | sends an e-mail |
+| `purchases_list`                 | In-app purchases, or one with all texts and prices | - |
+| `store_performance_get`          | Google Play installs, visitors and search terms per month, from the Play bulk reports | - |
+
+Answers are cut to what the next step needs. Tools that leave something out say
+so in their description and take a parameter for the rest (`details`,
+`language`, `country`, `offset`).
 
 ## Rank tracking at scale (example)
 
@@ -134,10 +128,10 @@ Loading hundreds of phrases across dozens of markets and measuring them:
    ships on Apple TV).
 2. `tracking_add_keywords` with one item per market. Each market holds at most
    80 keywords; anything over the cap comes back under `rejected`.
-3. `tracking_update_config` with `rankTrackingEnabled: true` (checks at 00:00
-   and 12:00 server time).
+3. `tracking_update_config` with `rankTrackingEnabled: true` (App Store checks
+   at 00:00 and 12:00, Google Play at 00:00 with a second pass at 03:00).
 4. `tracking_run_check`, then poll `tracking_check_status` until `status` is
-   `completed`. Lookups are spaced about 3.5 s apart on the App Store and 1.5 s
+   `completed`. Lookups are spaced about 3.5 s apart on the App Store and 3 s
    on Google Play, so 700 App Store keywords take roughly 40 minutes. When a
    store answers 403/429 the check slows that store down and pauses it for
    5 minutes, so a throttled run takes longer instead of failing. A lookup
