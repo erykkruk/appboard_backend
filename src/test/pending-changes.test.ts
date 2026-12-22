@@ -206,7 +206,22 @@ describe("pending text changes in the publishing overview", () => {
 		]);
 	});
 
-	it("names the version that can be changed, whichever row comes first", async () => {
+	it("names the version that can be changed, else the newest one", async () => {
+		const released = await seedApp("app_store");
+		await db.insert(appVersions).values(
+			["2.9.0", "2.10.0", "1.0"].map((versionString) => ({
+				appId: released,
+				externalId: `version-${versionString}`,
+				isEditable: false,
+				state: "READY_FOR_SALE",
+				versionString,
+			})),
+		);
+		expect((await overviewOf(released)).overview.version).toMatchObject({
+			isEditable: false,
+			versionString: "2.10.0",
+		});
+
 		const appId = await seedApp("app_store");
 		await db.insert(appVersions).values([
 			{

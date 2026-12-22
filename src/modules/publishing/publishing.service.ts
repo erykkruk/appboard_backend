@@ -488,8 +488,14 @@ export class PublishingService {
 				.where(eq(appVersions.appId, appId));
 
 			if (cachedVersions.length > 0) {
-				const latest =
-					cachedVersions.find((v) => v.isEditable) ?? cachedVersions[0];
+				// The rows come in no order, and an old version is no base for the
+				// number of the next one.
+				const [newest] = cachedVersions.toSorted((a, b) =>
+					b.versionString.localeCompare(a.versionString, undefined, {
+						numeric: true,
+					}),
+				);
+				const latest = cachedVersions.find((v) => v.isEditable) ?? newest;
 				version = {
 					isEditable: latest.isEditable,
 					state: latest.state,

@@ -168,6 +168,15 @@ describe("keyword score cache", () => {
 		expect(row?.scoredAt.getTime()).toBeGreaterThan(old.getTime());
 	});
 
+	it("says why a score is missing when the store refuses", async () => {
+		globalThis.fetch = (async () =>
+			new Response("", { status: 403 })) as unknown as typeof fetch;
+
+		const [score] = await ResearchService.keywordScores(["fitness"], COUNTRY);
+
+		expect(score.error).toContain("403");
+	});
+
 	it("serves an entry inside the TTL without a store call", async () => {
 		const calls = stubItunes();
 		const recent = new Date(

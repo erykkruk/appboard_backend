@@ -267,13 +267,15 @@ export class AuditService {
 		// Keywords belong to one market: take the audit that speaks the wanted
 		// language, else the one of the home market.
 		const home = await AuditService.resolveCountry(appId);
+		audits.sort(
+			(a, b) => Number(b.country === home) - Number(a.country === home),
+		);
 		const base = (code?: string) => code?.split("-")[0];
 		const row =
 			audits.find((a) => language && a.report?.language === language) ??
 			audits.find(
 				(a) => language && base(a.report?.language) === base(language),
 			) ??
-			audits.find((a) => a.country === home) ??
 			audits[0];
 		const report = row?.report ?? null;
 		if (!report) {

@@ -341,7 +341,12 @@ describe("app audit", () => {
 		});
 		await db
 			.insert(appAudits)
-			.values([audit("de", "de-DE"), audit("us", "en-US"), audit("pl", "pl")]);
+			.values([
+				audit("de", "de-DE"),
+				audit("gb", "en-US"),
+				audit("us", "en-US"),
+				audit("pl", "pl"),
+			]);
 		const countryFor = async (query: string) => {
 			const res = await app.handle(
 				authRequest(
@@ -352,6 +357,8 @@ describe("app audit", () => {
 		};
 		expect(await countryFor("?language=pl")).toBe("pl");
 		expect(await countryFor("?language=de-AT")).toBe("de");
+		// Two markets speak it: the home market comes first.
+		expect(await countryFor("?language=en-US")).toBe("us");
 		// The home market, when no language is asked for or none fits.
 		expect(await countryFor("")).toBe("us");
 		expect(await countryFor("?language=ja")).toBe("us");
