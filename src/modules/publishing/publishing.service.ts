@@ -393,18 +393,6 @@ async function processScreenshot(
 	return { buffer: processed, height: targetH, width: targetW };
 }
 
-const LISTING_FIELDS = [
-	"fullDesc",
-	"keywords",
-	"marketingUrl",
-	"privacyUrl",
-	"promoText",
-	"shortDesc",
-	"supportUrl",
-	"title",
-	"whatsNew",
-] as const;
-
 /** One pending text next to the one in the store, for whoever approves it. */
 export interface PendingTextDiff {
 	field: string;
@@ -448,12 +436,6 @@ export class PublishingService {
 				),
 			);
 
-		const remoteListings = await db
-			.select()
-			.from(listings)
-			.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
-
-		const remoteByLang = new Map(remoteListings.map((l) => [l.language, l]));
 		const diffsByLang = new Map(
 			(await ListingsService.getDraftDiffs(appId)).map((d) => [
 				d.language,
@@ -463,32 +445,22 @@ export class PublishingService {
 
 		const listingChanges = dirtyDrafts
 			.map((draft) => {
-				const remote = remoteByLang.get(draft.language);
-				const changedFields: string[] = [];
-				for (const field of LISTING_FIELDS) {
-					const draftVal = draft[field] ?? null;
-					const remoteVal = remote?.[field] ?? null;
-					if (draftVal !== remoteVal) {
-						changedFields.push(field);
-					}
-				}
+				const diffs = (diffsByLang.get(draft.language) ?? [])
+					// Only what a publish sends: it leaves a field without a draft
+					// text alone, and the App Store has no video address.
+					.filter(
+						(diff) =>
+							diff.newValue !== null &&
+							!(diff.field === "videoUrl" && app.store.type === "app_store"),
+					)
+					.map((diff): PendingTextDiff => ({ ...diff, source: "listing" }));
 				return {
-					diffs: (diffsByLang.get(draft.language) ?? [])
-						// Only what a publish sends: it leaves a field without a draft
-						// text alone, and the App Store has no video address.
-						.filter(
-							(diff) =>
-								diff.newValue !== null &&
-								!(diff.field === "videoUrl" && app.store.type === "app_store"),
-						)
-						.map((diff): PendingTextDiff => ({ ...diff, source: "listing" })),
-					fields: changedFields,
+					diffs,
+					fields: diffs.map((diff) => diff.field),
 					language: draft.language,
 				};
 			})
-			// `fields` never lists the video address, yet a publish sends it: a
-			// change nobody can see here would go out without being approved.
-			.filter((c) => c.fields.length > 0 || c.diffs.length > 0);
+			.filter((c) => c.diffs.length > 0);
 
 		// App Store listing content lives in per-version localizations, NOT the
 		// `listings` table — fold dirty version-localization drafts into the same
@@ -1764,25 +1736,25 @@ export class PublishingService {
 			if (vl.source !== "draft" || !vl.isDirty) continue;
 			const remote = byVersionLang.get(`${vl.versionId}:${vl.language}:remote`);
 			const diffs: PendingTextDiff[] = [];
-			const fields: string[] = [];
 			for (const field of PublishingService.VERSION_LOC_FIELDS) {
 				const draftVal = vl[field] ?? null;
 				const remoteVal = remote?.[field] ?? null;
-				if (draftVal === remoteVal || draftVal === null) continue;
-				fields.push(field);
 				// Same rule as ListingsService.getDraftDiffs: an empty text and one
 				// the store never had look the same to a person.
-				if (draftVal !== (remoteVal ?? "")) {
-					diffs.push({
-						field,
-						newValue: draftVal,
-						oldValue: remoteVal,
-						source: "version",
-					});
-				}
+				if (draftVal === null || draftVal === (remoteVal ?? "")) continue;
+				diffs.push({
+					field,
+					newValue: draftVal,
+					oldValue: remoteVal,
+					source: "version",
+				});
 			}
-			if (fields.length > 0) {
-				changes.push({ diffs, fields, language: vl.language });
+			if (diffs.length > 0) {
+				changes.push({
+					diffs,
+					fields: diffs.map((diff) => diff.field),
+					language: vl.language,
+				});
 			}
 		}
 		return changes;

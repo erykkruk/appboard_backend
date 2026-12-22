@@ -100,7 +100,11 @@ describe("pending text changes in the publishing overview", () => {
 		expect(overview.hasPendingChanges).toBe(true);
 		const [change] = overview.listings.changes;
 		expect(change.language).toBe("en-US");
-		expect(change.fields).toEqual(["fullDesc", "title"]);
+		expect([...change.fields].sort()).toEqual([
+			"fullDesc",
+			"title",
+			"videoUrl",
+		]);
 		const byField = new Map(change.diffs.map((diff) => [diff.field, diff]));
 		expect(byField.size).toBe(3);
 		expect(byField.get("title")).toEqual({
@@ -125,9 +129,10 @@ describe("pending text changes in the publishing overview", () => {
 			remote: { fullDesc: "Beschreibung", title: "Alt" },
 		});
 		const { overview } = await overviewOf(play);
-		expect(overview.listings.changes[0].diffs.map((d) => d.field)).toEqual([
-			"title",
-		]);
+		expect(overview.listings.changes[0]).toMatchObject({
+			diffs: [{ field: "title" }],
+			fields: ["title"],
+		});
 
 		const ios = await seedApp("app_store");
 		await seedListing(ios, "en-US", {
