@@ -297,21 +297,47 @@ describe("adding iPhone Duo screenshots", () => {
 		expect(store.duoFiles(EN)).toEqual(["a.png", "x.png", "b.png"]);
 	});
 
-	it("takes a placement back that Apple made without saying so", async () => {
+	it("goes on with a placement that Apple made without saying so", async () => {
 		const store = setUpStore();
 		let placed = 0;
 		store.faults.createUnanswered = ({ type }) =>
 			type === "appAssetLibraryPlacements" && ++placed === 2;
 
+		const ids = await addDuoScreenshots(store.client, {
+			appleAppId: APPLE_APP_ID,
+			files: await files("a.png", "b.png", "c.png"),
+			localizationId: EN,
+		});
+
+		expect(store.duoFiles(EN)).toEqual(["a.png", "b.png", "c.png"]);
+		expect(ids).toEqual(
+			(await listDuoScreenshots(store.client, EN)).map(({ id }) => id),
+		);
+
+		// The same on a copy: half a listing would be skipped by the next one.
+		placed = 0;
+		const source = await listDuoScreenshots(store.client, EN);
+		expect(await copyDuoScreenshots(store.client, source, PL)).toBe(3);
+		expect(store.duoFiles(PL)).toEqual(["a.png", "b.png", "c.png"]);
+	});
+
+	it("does not look for a placement that Apple throttled", async () => {
+		const store = setUpStore();
+		store.faults.create = ({ type }) => type === "appAssetLibraryPlacements";
+		store.faults.status = 429;
+
 		await expect(
 			addDuoScreenshots(store.client, {
 				appleAppId: APPLE_APP_ID,
-				files: await files("a.png", "b.png"),
+				files: await files("a.png"),
 				localizationId: EN,
 			}),
-		).rejects.toThrow("not answered");
+		).rejects.toThrow("appAssetLibraryPlacements refused");
 
-		expect(store.duoFiles(EN)).toEqual([]);
+		// Only the one before the upload, for the limit of ten.
+		expect(store.calls.filter((c) => c.endsWith("/placements"))).toHaveLength(
+			1,
+		);
 		expect(store.images.size).toBe(0);
 	});
 
@@ -365,33 +391,6 @@ describe("adding iPhone Duo screenshots", () => {
 		});
 		// This read decides what stays in the store: it gets every attempt.
 		expect(attempts).toEqual([undefined]);
-	});
-
-	it("leaves a placement alone that somebody else may have made", async () => {
-		const store = setUpStore();
-		await addDuoScreenshots(store.client, {
-			appleAppId: APPLE_APP_ID,
-			files: await files("a.png", "b.png"),
-			localizationId: EN,
-		});
-		const source = await listDuoScreenshots(store.client, EN);
-		let placed = 0;
-		store.faults.create = ({ type }) => {
-			if (type !== "appAssetLibraryPlacements" || ++placed !== 2) return false;
-			store.place(PL, source[1].imageId);
-			return true;
-		};
-		store.faults.status = 503;
-
-		await expect(
-			copyDuoScreenshots(store.client, source, PL),
-		).rejects.toMatchObject({
-			response: {
-				data: { info: expect.stringContaining("still be on the listing: 1") },
-			},
-		});
-
-		expect(store.duoFiles(PL)).toEqual(["b.png"]);
 	});
 
 	it("takes the upload back when the placement fails after the processing", async () => {
@@ -909,6 +908,37 @@ describe("publishing endpoints with iPhone Duo", () => {
 		created = 0;
 		expect((await split("APP_IPHONE_65", PHONE, 4)).status).toBe(502);
 		expect(store.setFiles(EN, "APP_IPHONE_65")).toEqual(["a.png", "b.png"]);
+	});
+
+	it("removes no reservation when two calls upload the same file", async () => {
+		await upload("APP_IPHONE_65", PHONE, "a.png");
+		store.faults.createUnanswered = (request) => {
+			if (request.type !== "appScreenshots") return false;
+			store.reserveAgain(request);
+			return true;
+		};
+
+		const { body, status } = await copy();
+
+		expect(status).toBe(502);
+		expect(body.data.info).toContain("still be on the listing: 1");
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual(["a.png", "a.png"]);
+	});
+
+	it("waits with a set while one of its screenshots is being uploaded", async () => {
+		for (const name of ["a.png", "b.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		const finish = store.reopenScreenshot(
+			(await list()).screenshots[1].externalId,
+		);
+
+		const early = await copy();
+		expect(early.status).toBe(502);
+		expect(early.body.data.info).toContain("no image for it yet");
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual([]);
+
+		finish();
+		expect((await copy()).body.copied).toBe(2);
 	});
 
 	it("counts every screenshot of a set that may be left", async () => {

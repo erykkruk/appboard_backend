@@ -28,6 +28,7 @@ import {
 	extractAscError,
 	isAscNotFound,
 	isAscOutage,
+	isAscUnconfirmed,
 	MAX_ASC_OUTAGES,
 } from "@/providers/app-store/asc-errors";
 import {
@@ -461,14 +462,11 @@ function deliveryState(attributes: ApiResource["attributes"]): unknown {
 		?.state;
 }
 
-/** Apple never got the file or could not process it: there is no image to copy. */
-const NO_IMAGE_STATES: readonly unknown[] = ["AWAITING_UPLOAD", "FAILED"];
-
 /** What one call has added to a screenshot set, to be taken back when it fails. */
 interface AddedToSet {
 	created: { id: string; type: string }[];
 	/** The file whose reservation was requested and not confirmed yet. */
-	reserving?: string;
+	reserving?: { fileName: string; fileSize: number };
 }
 
 /** Runs a store request and passes a refusal on with Apple's reason. */
@@ -3594,8 +3592,7 @@ export class PublishingService {
 			}
 
 			const screenshots = sourceSet.screenshots.filter(
-				({ attributes }) =>
-					!NO_IMAGE_STATES.includes(deliveryState(attributes)),
+				({ attributes }) => deliveryState(attributes) !== "FAILED",
 			);
 			noteUnprocessed(device, screenshots.length, sourceSet.screenshots.length);
 			if (screenshots.length === 0) continue;
@@ -3697,9 +3694,13 @@ export class PublishingService {
 		file: { buffer: Buffer; fileName: string },
 		added: AddedToSet,
 	): Promise<void> {
-		added.reserving = file.fileName;
+		const attributes = {
+			fileName: file.fileName,
+			fileSize: file.buffer.length,
+		};
+		added.reserving = attributes;
 		const screenshot = await client.create({
-			attributes: { fileName: file.fileName, fileSize: file.buffer.length },
+			attributes,
 			relationships: {
 				appScreenshotSet: { id: screenshotSetId, type: "appScreenshotSets" },
 			},
@@ -3720,7 +3721,7 @@ export class PublishingService {
 	): Promise<never> {
 		const own = [...created];
 		let unsure = 0;
-		if (reserving && isAscOutage(err)) {
+		if (reserving && isAscUnconfirmed(err)) {
 			// Apple may have made the reservation and only failed to say so. It has
 			// no file yet, so it is nobody's finished screenshot.
 			const known = new Set([...before, ...created.map(({ id }) => id)]);
@@ -3728,14 +3729,17 @@ export class PublishingService {
 				const { data } = await client.readAll(
 					`appScreenshotSets/${screenshotSetId}/appScreenshots`,
 				);
-				for (const { attributes, id } of data ?? []) {
-					if (
+				const found = ((data ?? []) as ApiResource[]).filter(
+					({ attributes, id }) =>
 						!known.has(id) &&
-						attributes.fileName === reserving &&
-						deliveryState(attributes) === "AWAITING_UPLOAD"
-					)
-						own.push({ id, type: "appScreenshots" });
-				}
+						attributes.fileName === reserving.fileName &&
+						attributes.fileSize === reserving.fileSize &&
+						deliveryState(attributes) === "AWAITING_UPLOAD",
+				);
+				// With more than one, another call is uploading the same file.
+				if (found.length === 1)
+					own.push({ id: found[0].id, type: "appScreenshots" });
+				else unsure = found.length > 1 ? 1 : 0;
 			} catch {
 				unsure = 1;
 			}

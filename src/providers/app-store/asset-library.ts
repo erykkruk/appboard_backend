@@ -1,7 +1,7 @@
 import type { ApiClient, ApiResource } from "node-app-store-connect-api";
 import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
-import { isAscNotFound, isAscOutage } from "./asc-errors";
+import { isAscNotFound, isAscUnconfirmed } from "./asc-errors";
 import type { AscRequestOptions } from "./asc-fetch";
 import {
 	type DeliveryOutcome,
@@ -263,8 +263,8 @@ interface AddedAssets {
 	/** Images uploaded by this call. A copy has none: its images are in use. */
 	imageIds: string[];
 	placementIds: string[];
-	/** The image whose placement was requested and not confirmed yet. */
-	placing?: string;
+	/** Apple may have made one more placement: nobody could look for it. */
+	unconfirmed?: boolean;
 }
 
 /**
@@ -326,7 +326,7 @@ export async function addDuoScreenshots(
 					: undefined,
 		});
 	} catch (err) {
-		await takeBack(client, localizationId, added, err);
+		await takeBack(client, added, err);
 	}
 
 	return added.placementIds.map(toScreenshotId);
@@ -381,42 +381,22 @@ async function settlePlacements(
 /** Puts the listing back after a failed call and passes its error on. */
 async function takeBack(
 	client: ApiClient,
-	localizationId: string,
 	added: AddedAssets,
 	err: unknown,
 ): Promise<never> {
-	const placementIds = new Set(added.placementIds);
-	let unsure = 0;
-	if (added.placing && isAscOutage(err)) {
-		// Apple may have placed the image and only failed to say so.
-		try {
-			const found = (await listDuoScreenshots(client, localizationId)).filter(
-				({ id, imageId }) =>
-					imageId === added.placing && !placementIds.has(toPlacementId(id)),
-			);
-			// The image of a copy is not ours alone: somebody else may have placed it.
-			if (added.imageIds.includes(added.placing)) {
-				for (const { id } of found) placementIds.add(toPlacementId(id));
-			} else {
-				unsure = found.length;
-			}
-		} catch {
-			unsure = 1;
-		}
-	}
-
 	// Placements first: Apple does not delete an image that is still placed.
 	const left = await discardAll(
 		client,
 		[
-			...[...placementIds].map((id) => ({ id, type: PLACEMENT_RESOURCE })),
+			...added.placementIds.map((id) => ({ id, type: PLACEMENT_RESOURCE })),
 			...added.imageIds.map((id) => ({ id, type: IMAGE_RESOURCE })),
 		],
 		"iPhone Duo screenshot",
 	);
 	return failAfterRollback(
 		err,
-		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length + unsure,
+		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length +
+			(added.unconfirmed ? 1 : 0),
 	);
 }
 
@@ -449,7 +429,7 @@ export async function copyDuoScreenshots(
 			added,
 		);
 	} catch (err) {
-		await takeBack(client, targetLocalizationId, added, err);
+		await takeBack(client, added, err);
 	}
 	return added.placementIds.length;
 }
@@ -566,8 +546,7 @@ async function placeImages(
 	added: AddedAssets,
 ): Promise<void> {
 	for (const imageId of imageIds) {
-		added.placing = imageId;
-		const placement = await client.create({
+		const request = {
 			attributes: {
 				placementGroup: group.id,
 				placementType: PLACEMENT_TYPE,
@@ -580,10 +559,44 @@ async function placeImages(
 				image: { id: imageId, type: IMAGE_RESOURCE },
 			},
 			type: PLACEMENT_RESOURCE,
-		});
-		added.placementIds.push(placement.id);
+		};
+		try {
+			added.placementIds.push((await client.create(request)).id);
+		} catch (err) {
+			added.placementIds.push(
+				await findUnconfirmed(client, localizationId, imageId, added, err),
+			);
+		}
 	}
-	added.placing = undefined;
+}
+
+/**
+ * Apple may have placed the image and only failed to say so. Then the placement
+ * is on the listing and the call goes on with it: taking everything back would
+ * throw away good work, and leaving it unnoticed would double it on a retry.
+ */
+async function findUnconfirmed(
+	client: ApiClient,
+	localizationId: string,
+	imageId: string,
+	added: AddedAssets,
+	err: unknown,
+): Promise<string> {
+	if (!isAscUnconfirmed(err)) throw err;
+
+	let listed: DuoScreenshot[];
+	try {
+		listed = await listDuoScreenshots(client, localizationId);
+	} catch {
+		added.unconfirmed = true;
+		throw err;
+	}
+	const placed = listed
+		.filter((screenshot) => screenshot.imageId === imageId)
+		.map(({ id }) => toPlacementId(id))
+		.find((id) => !added.placementIds.includes(id));
+	if (!placed) throw err;
+	return placed;
 }
 
 async function orderPlacements(

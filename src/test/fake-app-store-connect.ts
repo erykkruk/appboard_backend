@@ -585,6 +585,21 @@ export function createFakeAppStoreConnect(options: FakeOptions) {
 				{ id: nextId("pl"), imageId },
 			]);
 		},
+		/** A screenshot whose file is still on its way. Returns how it arrives. */
+		reopenScreenshot: (id: string) => {
+			const target = screenshot(id) as StoredImage;
+			const finished = target.attributes;
+			target.attributes = {
+				...finished,
+				assetDeliveryState: { state: "AWAITING_UPLOAD" },
+				imageAsset: undefined,
+			};
+			return () => {
+				target.attributes = finished;
+			};
+		},
+		/** A second call that sends the same request at the same moment. */
+		reserveAgain: (request: CreateOptions) => create(request),
 		screenshotName: (id: string) => screenshot(id)?.attributes.fileName,
 		/** Names in a screenshot set of a language, in store order. */
 		setFiles: (localizationId: string, displayType: string) =>

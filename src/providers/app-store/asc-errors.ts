@@ -70,6 +70,14 @@ export function isAscOutage(
 	);
 }
 
+/**
+ * True when a write got no usable answer, so Apple may have applied it. A
+ * throttled one never got that far.
+ */
+export function isAscUnconfirmed(err: unknown): boolean {
+	return isAscOutage(err) && Number(ascErrors(err)[0]?.status) !== 429;
+}
+
 /** True when Apple says that the resource does not exist (any more). */
 export function isAscNotFound(err: unknown): boolean {
 	return Number(ascErrors(err)[0]?.status) === 404;
