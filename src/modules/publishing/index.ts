@@ -2,8 +2,13 @@ import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
-import { extractAscError } from "@/providers/app-store/asc-errors";
-import { buildError } from "@/utils/errors";
+import {
+	ASC_NOT_ANSWERING,
+	extractAscError,
+	isAscOutage,
+	MAX_ASC_OUTAGES,
+} from "@/providers/app-store/asc-errors";
+import { buildError, errorData } from "@/utils/errors";
 import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
@@ -354,11 +359,10 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.get(
 		"/:appId/publishing/versions/:versionId/screenshots",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.getVersionScreenshots(
-				params.appId,
-				params.versionId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.getVersionScreenshots(params.appId, params.versionId),
 			);
 		},
 		{
@@ -573,8 +577,17 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 				targetLanguage: string;
 			}[] = [];
 			let firstError: unknown;
+			let outages = 0;
 			for (const target of targets) {
 				if (!target || target === body.sourceLanguage) continue;
+				if (outages >= MAX_ASC_OUTAGES) {
+					results.push({
+						copied: 0,
+						error: ASC_NOT_ANSWERING,
+						targetLanguage: target,
+					});
+					continue;
+				}
 				try {
 					const result = await PublishingService.copyScreenshots(
 						params.appId,
@@ -585,8 +598,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 						body.copyLocalizations,
 					);
 					results.push({ ...result, targetLanguage: target });
+					outages = 0;
 				} catch (err) {
 					firstError ??= err;
+					outages =
+						isAscOutage(err) || errorData(err).unavailable ? outages + 1 : 0;
 					results.push({
 						copied: 0,
 						error: extractAscError(err),
@@ -684,11 +700,13 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.delete(
 		"/:appId/publishing/screenshot-sets/:screenshotSetId",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.deleteAllScreenshots(
-				params.appId,
-				params.screenshotSetId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.deleteAllScreenshots(
+					params.appId,
+					params.screenshotSetId,
+				),
 			);
 		},
 		{

@@ -8,12 +8,15 @@ import {
 	it,
 	spyOn,
 } from "bun:test";
+import { eq } from "drizzle-orm";
 import { Elysia } from "elysia";
 import sharp from "sharp";
+import { AssetsService } from "@/modules/assets/assets.service";
 import { publishingController } from "@/modules/publishing";
 import { AppStoreProvider } from "@/providers/app-store";
 import {
 	addDuoScreenshots,
+	clearDuoGroupCache,
 	isDuoScreenshotId,
 	isDuoScreenshotSetId,
 	listDuoScreenshots,
@@ -35,18 +38,20 @@ import {
 } from "@/test/setup";
 import { encrypt } from "@/utils/crypto";
 import { db } from "@/utils/db";
-import { apps, stores } from "@/utils/db/schema";
+import { apps, assets, stores } from "@/utils/db/schema";
 
 const APPLE_APP_ID = "1234567890";
 const EN = "loc-en";
 const PL = "loc-pl";
 const OUTER = { height: 2034, width: 1398 };
 const INNER = { height: 2853, width: 2007 };
+const PHONE = { height: 2778, width: 1284 };
 const NO_WAIT = { intervalMs: 1, maxAttempts: 2 };
 
 const originalFetch = globalThis.fetch;
 
 function setUpStore() {
+	clearDuoGroupCache();
 	const store = createFakeAppStoreConnect({
 		appleAppId: APPLE_APP_ID,
 		localizations: { "en-US": EN, pl: PL },
@@ -83,6 +88,16 @@ describe("iPhone Duo placement group", () => {
 			),
 		);
 		expect(resolveDuoGroup(renamed)?.id).toBe("IPHONE_DUO_V2");
+	});
+
+	it("follows a changed screenshot limit", () => {
+		const changed = JSON.parse(
+			JSON.stringify(REF_DATA).replace(
+				`"maxCount":${DUO_MAX_COUNT}`,
+				'"maxCount":7',
+			),
+		);
+		expect(resolveDuoGroup(changed)?.maxCount).toBe(7);
 	});
 
 	it("never falls back to the iMessage group", () => {
@@ -220,6 +235,157 @@ describe("adding iPhone Duo screenshots", () => {
 		expect(store.images.size).toBe(0);
 	});
 
+	it("refuses a position outside the existing screenshots", async () => {
+		const store = setUpStore();
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("a.png"),
+				insertAt: 3,
+				localizationId: EN,
+			}),
+		).rejects.toMatchObject({ response: { code: "BAD_REQUEST" } });
+		expect(store.images.size).toBe(0);
+	});
+
+	it("takes everything back when Apple rejects an image after a while", async () => {
+		const store = setUpStore();
+		store.faults.imageState = "UPLOAD_COMPLETE";
+		let reads = 0;
+		store.faults.read = (path) => {
+			if (path === "appAssetLibraryImages/img-2" && ++reads === 2) {
+				const attributes = store.images.get("img-2")?.attributes ?? {};
+				attributes.state = "FAILED";
+				attributes.stateDetails = [{ code: "IMAGE_INCORRECT" }];
+			}
+			return false;
+		};
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("good.png", "bad.png"),
+				localizationId: EN,
+				pollOptions: { intervalMs: 1, maxAttempts: 5 },
+			}),
+		).rejects.toThrow("IMAGE_INCORRECT");
+		expect(store.duoFiles(EN)).toEqual([]);
+		expect(store.images.size).toBe(0);
+	});
+
+	it("puts the listing back when the order is refused, so a retry adds nothing twice", async () => {
+		const store = setUpStore();
+		const add = async (insertAt: number | undefined, ...names: string[]) =>
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files(...names),
+				insertAt,
+				localizationId: EN,
+			});
+		await add(undefined, "a.png", "b.png");
+		store.faults.create = ({ type }) =>
+			type === "appAssetLibraryPlacementOrderingRequests";
+
+		await expect(add(1, "x.png")).rejects.toThrow("refused");
+		expect(store.duoFiles(EN)).toEqual(["a.png", "b.png"]);
+		expect(store.images.size).toBe(2);
+
+		store.faults.create = undefined;
+		await add(1, "x.png");
+		expect(store.duoFiles(EN)).toEqual(["a.png", "x.png", "b.png"]);
+	});
+
+	it("takes a placement back that Apple made without saying so", async () => {
+		const store = setUpStore();
+		let placed = 0;
+		store.faults.createUnanswered = ({ type }) =>
+			type === "appAssetLibraryPlacements" && ++placed === 2;
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("a.png", "b.png"),
+				localizationId: EN,
+			}),
+		).rejects.toThrow("not answered");
+
+		expect(store.duoFiles(EN)).toEqual([]);
+		expect(store.images.size).toBe(0);
+	});
+
+	it("says how many new screenshots stayed when they cannot be taken back", async () => {
+		const store = setUpStore();
+		let placed = 0;
+		store.faults.create = ({ type }) =>
+			type === "appAssetLibraryPlacements" && ++placed === 3;
+		store.faults.remove = () => true;
+		store.faults.status = 503;
+
+		await expect(
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files("a.png", "b.png", "c.png"),
+				localizationId: EN,
+			}),
+		).rejects.toMatchObject({
+			response: {
+				code: "STORE_API_ERROR",
+				data: { info: expect.stringContaining("still on the listing: 2") },
+			},
+		});
+
+		// Two unanswered deletes are enough to know that the rest will not work.
+		expect(store.calls.filter((c) => c.startsWith("delete "))).toHaveLength(2);
+	});
+
+	it("keeps what somebody else changed during the upload", async () => {
+		const store = setUpStore();
+		const add = async (insertAt: number | undefined, name: string) =>
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files(name),
+				insertAt,
+				localizationId: EN,
+			});
+		await add(undefined, "a.png");
+		await add(undefined, "b.png");
+		const [{ id }] = await listDuoScreenshots(store.client, EN);
+		let changed = false;
+		store.faults.read = (path) => {
+			if (path.startsWith("appAssetLibraryImages/") && !changed) {
+				changed = true;
+				store.unplace(id.replace("duo-", ""));
+				store.place(EN, "img-1");
+			}
+			return false;
+		};
+
+		await add(1, "x.png");
+
+		expect(store.duoFiles(EN)).toEqual(["b.png", "x.png", "a.png"]);
+	});
+
+	it("keeps the order of the uploads when Apple gets done in another one", async () => {
+		const store = setUpStore();
+		store.faults.imageState = "UPLOAD_COMPLETE";
+		const add = async (fileName: string, maxAttempts: number) =>
+			addDuoScreenshots(store.client, {
+				appleAppId: APPLE_APP_ID,
+				files: await files(fileName),
+				localizationId: EN,
+				pollOptions: { intervalMs: 5, maxAttempts },
+			});
+
+		const slow = add("first.png", 20);
+		while (!store.calls.some((call) => call.startsWith("commit ")))
+			await Bun.sleep(1);
+		await add("second.png", 1);
+		await slow;
+
+		expect(store.duoFiles(EN)).toEqual(["first.png", "second.png"]);
+	});
+
 	it("refuses more than the shared limit before anything is uploaded", async () => {
 		const store = setUpStore();
 		const names = Array.from({ length: DUO_MAX_COUNT }, (_, i) => `${i}.png`);
@@ -339,9 +505,43 @@ describe("publishing endpoints with iPhone Duo", () => {
 		height: number;
 		language: string;
 		screenshotSetId: string;
+		state?: string;
 		url: string;
 		width: number;
 	}
+
+	const copy = (displayType?: string, targets?: string[]) =>
+		send("POST", "screenshots/copy", {
+			displayType,
+			sourceLanguage: "en-US",
+			targetLanguage: "pl",
+			targetLanguages: targets,
+			versionId: store.versionId,
+		});
+
+	const split = async (
+		displayType: string,
+		part: { height: number; width: number },
+		parts: number,
+		fields: Record<string, string> = {},
+		panorama?: Buffer,
+	) => {
+		const image =
+			panorama ??
+			(await png({ height: part.height, width: part.width * parts }));
+		const form = new FormData();
+		form.append("displayType", displayType);
+		form.append(
+			"file",
+			new File([new Uint8Array(image)], "pano.png", { type: "image/png" }),
+		);
+		form.append("language", "en-US");
+		form.append("parts", String(parts));
+		form.append("versionId", store.versionId);
+		for (const [name, value] of Object.entries(fields))
+			form.append(name, value);
+		return send("POST", "screenshots/split-upload", form);
+	};
 
 	const list = async () => {
 		const { body } = await send(
@@ -355,7 +555,7 @@ describe("publishing endpoints with iPhone Duo", () => {
 	};
 
 	it("lists both displays in one ordered set next to the other devices", async () => {
-		await upload("APP_IPHONE_65", { height: 2778, width: 1284 }, "phone.png");
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
 		const outer = await upload("APP_IPHONE_DUO", OUTER, "outer.jpg");
 		const inner = await upload("APP_IPHONE_DUO", INNER, "inner.png");
 		expect(outer).toMatchObject({ body: { uploaded: true }, status: 200 });
@@ -410,10 +610,18 @@ describe("publishing endpoints with iPhone Duo", () => {
 	});
 
 	it("still lists the other devices when Apple does not answer for Duo", async () => {
-		await upload("APP_IPHONE_65", { height: 2778, width: 1284 }, "phone.png");
-		store.faults.read = (path) => path.endsWith("/placements");
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+		const attempts: (number | undefined)[] = [];
+		store.faults.read = (path, request) => {
+			if (!path.endsWith("/placements")) return false;
+			attempts.push(request?.maxAttempts);
+			return true;
+		};
 
 		const { screenshots, unavailableDisplayTypes } = await list();
+
+		// Asked for the first of two languages only, and without the full retries.
+		expect(attempts).toEqual([2]);
 
 		expect(screenshots.map((s) => s.displayType)).toEqual(["APP_IPHONE_65"]);
 		expect(unavailableDisplayTypes).toEqual(["APP_IPHONE_DUO"]);
@@ -446,18 +654,90 @@ describe("publishing endpoints with iPhone Duo", () => {
 		expect(store.images.size).toBe(3);
 	});
 
+	it("reorders when a screenshot of the page is gone from the store", async () => {
+		await upload("APP_IPHONE_DUO", OUTER, "a.png");
+		await upload("APP_IPHONE_DUO", OUTER, "b.png");
+		const [a, b] = (await list()).screenshots;
+
+		const { body } = await send("PATCH", "screenshots/reorder", {
+			screenshotIds: [b.externalId, "duo-deleted-meanwhile", a.externalId],
+			screenshotSetId: a.screenshotSetId,
+		});
+
+		expect(body).toEqual({ reordered: true });
+		expect(store.duoFiles(EN)).toEqual(["b.png", "a.png"]);
+	});
+
+	it("deletes all although somebody else was faster with one", async () => {
+		for (const name of ["a.png", "b.png"])
+			await upload("APP_IPHONE_DUO", OUTER, name);
+		const [a] = (await list()).screenshots;
+		store.faults.remove = (path) => {
+			if (path.endsWith(a.externalId.replace("duo-", "/")))
+				store.unplace(a.externalId.replace("duo-", ""));
+			return false;
+		};
+
+		const { status } = await send(
+			"DELETE",
+			`screenshot-sets/${a.screenshotSetId}`,
+		);
+
+		expect(status).toBe(200);
+		expect(store.duoFiles(EN)).toEqual([]);
+	});
+
+	it("still deletes, clears and reorders the other devices", async () => {
+		for (const name of ["a.png", "b.png", "c.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		const [a, b, c] = (await list()).screenshots;
+		const left = () => store.setFiles(EN, "APP_IPHONE_65");
+
+		await send("PATCH", "screenshots/reorder", {
+			screenshotIds: [c.externalId, b.externalId, a.externalId],
+			screenshotSetId: a.screenshotSetId,
+		});
+		expect(left()).toEqual(["c.png", "b.png", "a.png"]);
+		await send("DELETE", `screenshots/${b.externalId}`);
+		expect(left()).toEqual(["c.png", "a.png"]);
+		const { body } = await send(
+			"DELETE",
+			`screenshot-sets/${a.screenshotSetId}`,
+		);
+		expect(body).toEqual({ deleted: 2 });
+		expect(left()).toEqual([]);
+	});
+
+	it("passes Apple's reason on when a delete or a new order is refused", async () => {
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+		await upload("APP_IPHONE_DUO", OUTER, "duo.png");
+		store.faults.remove = () => true;
+		store.faults.order = () => true;
+		store.faults.create = () => true;
+
+		for (const shot of (await list()).screenshots) {
+			const answers = [
+				await send("DELETE", `screenshots/${shot.externalId}`),
+				await send("DELETE", `screenshot-sets/${shot.screenshotSetId}`),
+				await send("PATCH", "screenshots/reorder", {
+					screenshotIds: [shot.externalId],
+					screenshotSetId: shot.screenshotSetId,
+				}),
+			];
+			for (const { body, status } of answers) {
+				expect(status).toBe(502);
+				expect(body).toMatchObject({
+					code: "STORE_API_ERROR",
+					data: { info: expect.stringMatching(/refused|not removed/) },
+				});
+			}
+		}
+	});
+
 	it("copies Duo to another language without uploading again", async () => {
-		await upload("APP_IPHONE_65", { height: 2778, width: 1284 }, "phone.png");
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
 		await upload("APP_IPHONE_DUO", OUTER, "outer.png");
 		await upload("APP_IPHONE_DUO", INNER, "inner.png");
-		const copy = (displayType?: string) =>
-			send("POST", "screenshots/copy", {
-				displayType,
-				sourceLanguage: "en-US",
-				targetLanguage: "pl",
-				versionId: store.versionId,
-			});
-
 		const duoOnly = await copy("APP_IPHONE_DUO");
 		expect(duoOnly.body.copied).toBe(2);
 		expect(store.duoFiles(PL)).toEqual(["outer.png", "inner.png"]);
@@ -472,17 +752,112 @@ describe("publishing endpoints with iPhone Duo", () => {
 	});
 
 	it("copies the other devices when the Duo lookup fails", async () => {
-		await upload("APP_IPHONE_65", { height: 2778, width: 1284 }, "phone.png");
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
 		store.faults.read = (path) => path.endsWith("/placements");
 
-		const { body } = await send("POST", "screenshots/copy", {
-			sourceLanguage: "en-US",
-			targetLanguage: "pl",
-			versionId: store.versionId,
+		const { body, status } = await copy();
+
+		expect(status).toBe(200);
+		expect(body.copied).toBe(1);
+		// A language that looks complete is not looked at again, so say it.
+		expect(body.results[0].error).toContain("iPhone Duo: ");
+		expect(store.setTypes(PL)).toEqual(["APP_IPHONE_65"]);
+	});
+
+	it("keeps the count when Duo is refused after the other devices", async () => {
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+		await upload("APP_IPHONE_DUO", OUTER, "a.png");
+		await upload("APP_IPHONE_DUO", OUTER, "b.png");
+		let placed = 0;
+		store.faults.create = ({ type }) =>
+			type === "appAssetLibraryPlacements" && ++placed === 2;
+
+		const { body } = await copy();
+
+		expect(body).toMatchObject({
+			copied: 1,
+			results: [{ copied: 1, error: expect.stringContaining("refused") }],
 		});
+		// Half a set would be skipped by the next copy.
+		expect(store.duoFiles(PL)).toEqual([]);
+		// The images belong to the source language as well.
+		expect(store.duoFiles(EN)).toEqual(["a.png", "b.png"]);
+		expect(store.images.size).toBe(2);
+	});
+
+	it("copies a set completely or not at all", async () => {
+		for (const name of ["a.png", "b.png"])
+			await upload("APP_IPHONE_65", PHONE, name);
+		let created = 0;
+		store.faults.create = ({ type }) =>
+			type === "appScreenshots" && ++created === 2;
+
+		const refused = await copy();
+		expect(refused.status).toBe(502);
+		expect(refused.body.data.info).toContain("appScreenshots refused");
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual([]);
+
+		store.faults.create = undefined;
+		store.faults.download = (id) => store.screenshotName(id) === "b.png";
+		const unread = await copy();
+		expect(unread.status).toBe(502);
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual([]);
+
+		store.faults.download = undefined;
+		expect((await copy()).body).toEqual({
+			copied: 2,
+			results: [{ copied: 2, targetLanguage: "pl" }],
+		});
+		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual(["a.png", "b.png"]);
+	});
+
+	it("leaves out the Duo screenshots Apple could not process and says so", async () => {
+		await upload("APP_IPHONE_DUO", OUTER, "a.png");
+		await upload("APP_IPHONE_DUO", OUTER, "b.png");
+		const [first] = store.images.values();
+		first.attributes.state = "FAILED";
+
+		expect((await list()).screenshots.map((s) => s.state)).toEqual([
+			"FAILED",
+			"PARENT_PREPARE_FOR_SUBMISSION",
+		]);
+		const { body } = await copy("APP_IPHONE_DUO");
 
 		expect(body.copied).toBe(1);
+		expect(body.results[0].error).toContain("1 of 2");
+		expect(store.duoFiles(PL)).toEqual(["b.png"]);
+	});
+
+	it("passes on why the Duo screenshots of the source could not be read", async () => {
+		await upload("APP_IPHONE_DUO", OUTER, "a.png");
+		store.faults.read = (path) => path.endsWith("/placements");
+
+		const { body, status } = await copy("APP_IPHONE_DUO");
+
+		expect(status).toBe(502);
+		expect(body.data.info).toContain("placements refused");
+	});
+
+	it("copies only the device that was asked for", async () => {
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+		await upload("APP_IPHONE_DUO", OUTER, "a.png");
+
+		await copy("APP_IPHONE_65");
+
 		expect(store.setTypes(PL)).toEqual(["APP_IPHONE_65"]);
+		expect(store.duoFiles(PL)).toEqual([]);
+	});
+
+	it("does not go through every language when Apple is down", async () => {
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+		store.faults.read = () => true;
+		store.calls.length = 0;
+
+		const { body, status } = await copy(undefined, ["pl", "de-DE", "fr-FR"]);
+
+		expect(status).toBe(502);
+		expect(body.data.info).toContain("fr-FR: not sent");
+		expect(store.calls).toHaveLength(2);
 	});
 
 	it("splits a panorama into inner-display screenshots at a position", async () => {
@@ -522,6 +897,76 @@ describe("publishing endpoints with iPhone Duo", () => {
 		const added = (await list()).screenshots.slice(1, 4);
 		expect(added.map((s) => s.externalId)).toEqual(body.screenshotIds);
 		expect(added.every((s) => s.width === INNER.width)).toBe(true);
+	});
+
+	it("cuts a panorama into its parts, sized for the display the caller chose", async () => {
+		const colours = [
+			{ b: 0, g: 0, r: 255 },
+			{ b: 0, g: 255, r: 0 },
+			{ b: 255, g: 0, r: 0 },
+		];
+		const panels = await Promise.all(
+			colours.map(async (background, i) => ({
+				input: await sharp({ create: { ...INNER, background, channels: 3 } })
+					.png()
+					.toBuffer(),
+				left: i * INNER.width,
+				top: 0,
+			})),
+		);
+		const panorama = await sharp(
+			await png({ height: INNER.height, width: INNER.width * 3 }),
+		)
+			.composite(panels)
+			.png()
+			.toBuffer();
+
+		await split(
+			"APP_IPHONE_DUO",
+			INNER,
+			3,
+			{ targetHeight: String(OUTER.height), targetWidth: String(OUTER.width) },
+			panorama,
+		);
+
+		const seen = await Promise.all(
+			[...store.images.values()].map(async ({ bytes }) => {
+				const image = sharp(bytes);
+				const [{ channels }, { width }] = await Promise.all([
+					image.stats(),
+					image.metadata(),
+				]);
+				return [width, ...channels.map(({ mean }) => Math.round(mean))];
+			}),
+		);
+		expect(seen).toEqual([
+			[OUTER.width, 255, 0, 0],
+			[OUTER.width, 0, 255, 0],
+			[OUTER.width, 0, 0, 255],
+		]);
+	});
+
+	it("splits into a set of another device at a position, or changes nothing", async () => {
+		await upload("APP_IPHONE_65", PHONE, "a.png");
+		await upload("APP_IPHONE_65", PHONE, "b.png");
+		store.faults.order = () => true;
+		const refused = await split("APP_IPHONE_65", PHONE, 4, { insertAt: "1" });
+		expect(refused.status).toBe(502);
+		expect(refused.body.data.info).toContain("order refused");
+		expect(store.setFiles(EN, "APP_IPHONE_65")).toEqual(["a.png", "b.png"]);
+
+		store.faults.order = undefined;
+		const { body } = await split("APP_IPHONE_65", PHONE, 4, { insertAt: "1" });
+
+		expect(body.uploaded).toBe(4);
+		expect(store.setFiles(EN, "APP_IPHONE_65")).toEqual([
+			"a.png",
+			"pano_part1.png",
+			"pano_part2.png",
+			"pano_part3.png",
+			"pano_part4.png",
+			"b.png",
+		]);
 	});
 
 	it("keeps another workspace out", async () => {
@@ -584,12 +1029,71 @@ describe("publishing endpoints with iPhone Duo", () => {
 		});
 
 		it("still syncs the other devices when Apple does not answer for Duo", async () => {
-			await upload("APP_IPHONE_65", { height: 2778, width: 1284 }, "phone.png");
+			await upload("APP_IPHONE_65", PHONE, "phone.png");
 			store.faults.read = (path) => path === "appAssetLibraryRefData";
 
-			const synced = await provider().fetchAssets(APPLE_APP_ID, "en-US");
+			const sync = provider();
+			const synced = await sync.fetchAssets(APPLE_APP_ID, "en-US");
+			store.calls.length = 0;
+			await sync.fetchAssets(APPLE_APP_ID, "pl");
 
 			expect(synced.map((asset) => asset.deviceType)).toEqual(["iPhone6.5"]);
+			// One failed lookup per sync, not one per language.
+			expect(store.calls).not.toContain("get appAssetLibraryRefData");
+		});
+
+		it("does not lose track of an upload that cannot be read back", async () => {
+			let reads = 0;
+			store.faults.read = (path) =>
+				path.endsWith("/placements") && ++reads === 2;
+
+			const uploaded = await provider().uploadAsset(
+				APPLE_APP_ID,
+				"en-US",
+				await png(INNER),
+				{
+					assetType: "screenshot",
+					deviceType: "iPhoneDuo",
+					fileName: "inner.png",
+				},
+			);
+
+			const [placed] = await listDuoScreenshots(store.client, EN);
+			expect(uploaded).toMatchObject({ externalId: placed.id, url: "" });
+		});
+
+		it("returns the screenshot it uploaded, not the first one", async () => {
+			const add = async (fileName: string) =>
+				provider().uploadAsset(APPLE_APP_ID, "en-US", await png(INNER), {
+					assetType: "screenshot",
+					deviceType: "iPhoneDuo",
+					fileName,
+				});
+
+			const first = await add("a.png");
+			const second = await add("b.png");
+
+			expect(second.externalId).not.toBe(first.externalId);
+		});
+
+		it("removes the rows an earlier sync made of the mirrored Duo set", async () => {
+			await upload("APP_IPHONE_DUO", OUTER, "a.png");
+			await db.insert(assets).values({
+				appId,
+				assetType: "screenshot",
+				deviceType: "APP_IPHONE_DUO",
+				externalId: "mirrored",
+				language: "en-US",
+				source: "remote",
+			});
+
+			await AssetsService.syncFromStore(appId);
+
+			const rows = await db
+				.select({ deviceType: assets.deviceType })
+				.from(assets)
+				.where(eq(assets.appId, appId));
+			expect(rows).toEqual([{ deviceType: "iPhoneDuo" }]);
 		});
 	});
 });
