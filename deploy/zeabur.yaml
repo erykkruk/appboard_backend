@@ -68,6 +68,8 @@ spec:
             default: https://${PUBLIC_DOMAIN}
           ALLOWED_ORIGINS:
             default: https://${PUBLIC_DOMAIN}
+          PANEL_URL:
+            default: https://${PUBLIC_DOMAIN}
           ENCRYPTION_KEY:
             default: ""
           ADMIN_EMAIL:

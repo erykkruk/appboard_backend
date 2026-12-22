@@ -26,6 +26,8 @@ spec:
           value: ${appboard-web.PUBLIC_URL}
         - key: ALLOWED_ORIGINS
           value: ${appboard-web.PUBLIC_URL}
+        - key: PANEL_URL
+          value: ${appboard-web.PUBLIC_URL}
         # Blank on purpose: a 64-hex key is generated and persisted on first boot.
         - key: ENCRYPTION_KEY
           value: ""

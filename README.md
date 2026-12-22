@@ -159,6 +159,7 @@ All configuration is loaded from environment variables and validated with [ArkTy
 | `ENCRYPTION_KEY` | ✅ | 64-char hex (32 bytes) for AES-256-GCM credential encryption — generate with `openssl rand -hex 32` |
 | `BETTER_AUTH_SECRET` | ✅ | Min. 32 chars, used by Better Auth for session signing |
 | `BETTER_AUTH_URL` | ✅ | Public base URL of the backend |
+| `PANEL_URL` | | Public URL of the panel, for the links in e-mails and in answers to AI agents (default `https://app.appboard.dev`) |
 | `NODE_ENV` | | `development` or `production` |
 | `SEED_USER_EMAIL` / `SEED_USER_NAME` | | Optional owner to create via `bun run db:seed` |
 | `ENABLE_TEST_AUTH` | | Dev/test only: enables the `X-Test-User-Id` auth bypass. Never honored in production |

@@ -15,6 +15,7 @@ Railway multi-service templates are created and published from the dashboard
    - `BETTER_AUTH_SECRET` = a long random string (min 32 chars)
    - `BETTER_AUTH_URL` = `https://${{appboard-web.RAILWAY_PUBLIC_DOMAIN}}`
    - `ALLOWED_ORIGINS` = `https://${{appboard-web.RAILWAY_PUBLIC_DOMAIN}}`
+   - `PANEL_URL` = `https://${{appboard-web.RAILWAY_PUBLIC_DOMAIN}}`
    - `ENCRYPTION_KEY` = *(leave empty — generated on first boot)*
    - `ADMIN_EMAIL` = `admin@example.com`
    - `ADMIN_PASSWORD` = a password for the first login
