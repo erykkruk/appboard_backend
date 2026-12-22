@@ -495,11 +495,9 @@ export class PublishingService {
 				const remote = remoteByLang.get(draft.language);
 				const changedFields: string[] = [];
 				for (const field of LISTING_FIELDS) {
-					const draftVal = draft[field] ?? null;
-					const remoteVal = remote?.[field] ?? null;
-					if (draftVal !== remoteVal) {
+					// The same rule as the push: a field the draft does not set is not sent.
+					if (draft[field] != null && !sameText(draft[field], remote?.[field]))
 						changedFields.push(field);
-					}
 				}
 				return { fields: changedFields, language: draft.language };
 			})
@@ -796,28 +794,28 @@ export class PublishingService {
 							externalId: loc.id,
 							keywords: (attrs.keywords as string) ?? "",
 							language: locale,
-							marketingUrl: (attrs.marketingUrl as string) ?? undefined,
-							promotionalText: (attrs.promotionalText as string) ?? undefined,
+							marketingUrl: (attrs.marketingUrl as string) ?? "",
+							promotionalText: (attrs.promotionalText as string) ?? "",
 							source: "remote",
 							subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-							supportUrl: (attrs.supportUrl as string) ?? undefined,
+							supportUrl: (attrs.supportUrl as string) ?? "",
 							syncedAt: now,
 							title: (infoLoc?.attributes?.name as string) ?? "",
 							versionId: dbVersion.id,
-							whatsNew: (attrs.whatsNew as string) ?? undefined,
+							whatsNew: (attrs.whatsNew as string) ?? "",
 						})
 						.onConflictDoUpdate({
 							set: {
 								description: (attrs.description as string) ?? "",
 								externalId: loc.id,
 								keywords: (attrs.keywords as string) ?? "",
-								marketingUrl: (attrs.marketingUrl as string) ?? undefined,
-								promotionalText: (attrs.promotionalText as string) ?? undefined,
+								marketingUrl: (attrs.marketingUrl as string) ?? "",
+								promotionalText: (attrs.promotionalText as string) ?? "",
 								subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-								supportUrl: (attrs.supportUrl as string) ?? undefined,
+								supportUrl: (attrs.supportUrl as string) ?? "",
 								syncedAt: now,
 								title: (infoLoc?.attributes?.name as string) ?? "",
-								whatsNew: (attrs.whatsNew as string) ?? undefined,
+								whatsNew: (attrs.whatsNew as string) ?? "",
 							},
 							target: [
 								versionLocalizations.versionId,
@@ -1069,6 +1067,18 @@ export class PublishingService {
 				info: "Copyright is only available for App Store apps",
 			});
 		}
+
+		// The version page saves what it has just loaded: that is not an edit.
+		const unchanged = await db.$count(
+			appVersions,
+			and(
+				eq(appVersions.appId, appId),
+				eq(appVersions.externalId, versionId),
+				eq(appVersions.copyright, copyright),
+				eq(appVersions.copyrightDirty, false),
+			),
+		);
+		if (unchanged > 0) return { savedLocally: false, updated: true };
 
 		// Save locally first
 		await db
@@ -1655,6 +1665,14 @@ export class PublishingService {
 				),
 			);
 
+		// The listing belongs to the version being prepared, not to one on sale.
+		const listingDrafts = dbVersion.isEditable
+			? await db
+					.select()
+					.from(listings)
+					.where(and(eq(listings.appId, appId), eq(listings.source, "draft")))
+			: [];
+
 		for (const draft of dirtyDrafts) {
 			if (!draft.externalId) {
 				errors.push(
@@ -1778,12 +1796,19 @@ export class PublishingService {
 						),
 					);
 
-				await ListingsService.saveSentVersionText(appId, draft.language, {
-					...versionLocAttrs,
-					...(titleRefusal === null
-						? { subtitle: infoAttrs.subtitle, title: infoAttrs.name }
-						: {}),
-				});
+				if (dbVersion.isEditable) {
+					await ListingsService.saveSentVersionText(
+						appId,
+						draft.language,
+						{
+							...versionLocAttrs,
+							...(titleRefusal === null
+								? { subtitle: infoAttrs.subtitle, title: infoAttrs.name }
+								: {}),
+						},
+						listingDrafts.find((l) => l.language === draft.language),
+					);
+				}
 
 				if (titleRefusal !== null) {
 					errors.push(`${draft.language}: title/subtitle: ${titleRefusal}`);
@@ -1831,6 +1856,7 @@ export class PublishingService {
 							stillHolds(appVersions, ["copyright"], dbVersion),
 						),
 					);
+				published++;
 			} catch (err) {
 				log.warn({ appId, err }, "Failed to push copyright to ASC");
 				errors.push(`${COPYRIGHT_REF}: ${extractAscError(err)}`);
@@ -3232,10 +3258,10 @@ export class PublishingService {
 				await ListingsService.updateDraft(appId, targetLanguage, {
 					fullDesc: source.fullDesc ?? undefined,
 					keywords: source.keywords ?? undefined,
-					promoText: source.promoText ?? undefined,
+					promoText: source.promoText || undefined,
 					shortDesc: source.shortDesc ?? undefined,
 					title: source.title ?? undefined,
-					whatsNew: source.whatsNew ?? undefined,
+					whatsNew: source.whatsNew || undefined,
 				});
 			}
 		} catch (err) {
@@ -3289,10 +3315,10 @@ export class PublishingService {
 					{
 						description: sourceLoc.description ?? undefined,
 						keywords: sourceLoc.keywords ?? undefined,
-						promotionalText: sourceLoc.promotionalText ?? undefined,
+						promotionalText: sourceLoc.promotionalText || undefined,
 						subtitle: sourceLoc.subtitle ?? undefined,
 						title: sourceLoc.title ?? undefined,
-						whatsNew: sourceLoc.whatsNew ?? undefined,
+						whatsNew: sourceLoc.whatsNew || undefined,
 					},
 				);
 			}

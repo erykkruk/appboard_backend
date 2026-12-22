@@ -689,20 +689,19 @@ export class AppStoreProvider implements StoreProvider {
 				const locale = attrs.locale as string;
 				const versionLoc = versionLocByLang.get(locale);
 
+				// Empty, not left out: a new version starts without the What's New of
+				// the last one, and our copy has to lose it too.
 				return {
 					fullDesc: (versionLoc?.attributes?.description as string) ?? "",
 					keywords: (versionLoc?.attributes?.keywords as string) ?? "",
 					language: locale,
-					marketingUrl:
-						(versionLoc?.attributes?.marketingUrl as string) ?? undefined,
-					privacyUrl: (attrs.privacyPolicyUrl as string) ?? undefined,
-					promoText:
-						(versionLoc?.attributes?.promotionalText as string) ?? undefined,
+					marketingUrl: (versionLoc?.attributes?.marketingUrl as string) ?? "",
+					privacyUrl: (attrs.privacyPolicyUrl as string) ?? "",
+					promoText: (versionLoc?.attributes?.promotionalText as string) ?? "",
 					shortDesc: (attrs.subtitle as string) ?? "",
-					supportUrl:
-						(versionLoc?.attributes?.supportUrl as string) ?? undefined,
+					supportUrl: (versionLoc?.attributes?.supportUrl as string) ?? "",
 					title: (attrs.name as string) ?? "",
-					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? undefined,
+					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? "",
 				};
 			});
 

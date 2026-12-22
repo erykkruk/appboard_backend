@@ -107,7 +107,7 @@ export async function saveSentTextToVersions(
 
 /**
  * An edit in the version editor also replaces the text a waiting listing draft
- * would send: the last edit wins, whichever screen it was made on.
+ * would send, so a later push of the listing cannot bring the older text back.
  */
 export async function overrideListingDraft(
 	appId: string,

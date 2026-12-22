@@ -198,9 +198,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.get(
 		"/:appId/publishing/versions",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.listVersions(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.listVersions(params.appId),
+			);
 		},
 		{
 			detail: {
@@ -658,11 +660,10 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.delete(
 		"/:appId/publishing/screenshots/:screenshotId",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.deleteScreenshot(
-				params.appId,
-				params.screenshotId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.deleteScreenshot(params.appId, params.screenshotId),
 			);
 		},
 		{
@@ -838,9 +839,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/sync-versions",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.syncVersions(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.syncVersions(params.appId),
+			);
 		},
 		{
 			detail: {
