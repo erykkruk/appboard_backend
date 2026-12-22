@@ -28,7 +28,7 @@ import { AppEventsService } from "@/modules/tracking/app-events.service";
 import { TrackingService } from "@/modules/tracking/tracking.service";
 import { db } from "@/utils/db";
 import { appAudits, apps, assets, listings, stores } from "@/utils/db/schema";
-import { buildError } from "@/utils/errors";
+import { buildError, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 import type {
 	AppAuditReport,
@@ -64,15 +64,6 @@ const WEEKLY_SWEEP_PAUSE_MS = 2000;
 /** Stored failure reason; long stack traces help nobody in a card. */
 const MAX_ERROR_CHARS = 300;
 
-/** The human sentence out of whatever the store client threw. */
-function describeError(error: unknown): string {
-	const err = error as { info?: unknown; message?: unknown } | null;
-	const text =
-		(typeof err?.info === "string" && err.info) ||
-		(typeof err?.message === "string" && err.message) ||
-		String(error);
-	return text.slice(0, MAX_ERROR_CHARS);
-}
 /** A run that has not finished in this long is treated as dead, not running. */
 const RUN_TIMEOUT_MS = 5 * 60 * 1000;
 /** Terms seeded into nightly tracking after the first audit of a country. */
@@ -505,7 +496,7 @@ export class AuditService {
 			await db
 				.update(appAudits)
 				.set({
-					lastError: describeError(error),
+					lastError: errorMessage(error).slice(0, MAX_ERROR_CHARS),
 					startedAt: null,
 					status: "failed",
 				})
