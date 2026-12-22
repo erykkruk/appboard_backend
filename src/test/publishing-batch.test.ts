@@ -125,8 +125,15 @@ describe("publishAll per-item report", () => {
 });
 
 describe("splitUpload on Google Play", () => {
+	let storeId: string;
+
+	afterAll(async () => {
+		if (storeId) await cleanupStores([storeId]);
+	});
+
 	it("places the parts where they were asked for in a filled set", async () => {
 		const store = await seedTestStore(getTestWorkspaceId());
+		storeId = store.id;
 		const { id: appId } = await seedTestApp(store.id);
 		const set = {
 			appId,
@@ -159,7 +166,6 @@ describe("splitUpload on Google Play", () => {
 			.from(assets)
 			.where(eq(assets.appId, appId))
 			.orderBy(assets.sortOrder);
-		await cleanupStores([store.id]);
 		expect(uploaded).toBe(2);
 		expect(rows.map((row) => row.name)).toEqual([
 			"first.png",

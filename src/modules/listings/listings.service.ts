@@ -11,7 +11,8 @@ import { db } from "@/utils/db";
 import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
 import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
-import { untouchedFields } from "./draft-sync";
+import { sameText, stillHolds, untouchedFields } from "./draft-sync";
+import { saveSentTextToVersions, toListingText } from "./version-text";
 
 const log = createLogger("listings-service");
 
@@ -326,6 +327,24 @@ export class ListingsService {
 		return { synced: fetched.length };
 	}
 
+	/** A version draft reached the store: the listing has the same text now. */
+	static async saveSentVersionText(
+		appId: string,
+		language: string,
+		sent: Parameters<typeof toListingText>[0],
+	) {
+		const text = toListingText(sent);
+		if (Object.keys(text).length === 0) return;
+		const { remote } = await ListingsService.getByLanguage(appId, language);
+		if (!remote) return;
+		const [after] = await db
+			.update(listings)
+			.set(text)
+			.where(eq(listings.id, remote.id))
+			.returning();
+		await ListingsService.moveUntouchedDraftFields(remote, after);
+	}
+
 	/**
 	 * Let the draft fields that nobody edited follow the store. A draft without
 	 * unsent changes follows completely: it is the base of the next edit.
@@ -391,19 +410,6 @@ export class ListingsService {
 			)
 			.limit(1);
 
-		if (existing.length > 0) {
-			await db
-				.update(listings)
-				.set({ ...data, isDirty: true })
-				.where(eq(listings.id, existing[0].id));
-			return db
-				.select()
-				.from(listings)
-				.where(eq(listings.id, existing[0].id))
-				.then((r) => r[0]);
-		}
-
-		// Create draft from remote if it exists
 		const remote = await db
 			.select()
 			.from(listings)
@@ -416,6 +422,33 @@ export class ListingsService {
 			)
 			.limit(1);
 
+		if (existing.length > 0) {
+			// A draft without unsent edits is as old as the publish that sent it,
+			// so the edit starts from the text the store has now. The public page
+			// of a link import lags behind what the user pasted: keep the draft.
+			const restart = !existing[0].isDirty && remote.length > 0;
+			const isApi =
+				restart &&
+				(await ListingsService.getAppWithStore(appId)).store.connectionMode ===
+					"api";
+			await db
+				.update(listings)
+				.set({
+					...(isApi
+						? Object.fromEntries(LISTING_FIELDS.map((f) => [f, remote[0][f]]))
+						: {}),
+					...data,
+					isDirty: true,
+				})
+				.where(eq(listings.id, existing[0].id));
+			return db
+				.select()
+				.from(listings)
+				.where(eq(listings.id, existing[0].id))
+				.then((r) => r[0]);
+		}
+
+		// Create draft from remote if it exists
 		const baseData =
 			remote.length > 0
 				? {
@@ -541,8 +574,7 @@ export class ListingsService {
 				// Existing remote: send only changed fields
 				for (const field of LISTING_FIELDS) {
 					const draftVal = draft[field] ?? null;
-					const remoteVal = remote[field] ?? null;
-					if (draftVal !== remoteVal && draftVal !== null) {
+					if (draftVal !== null && !sameText(draftVal, remote[field])) {
 						changedFields[field] = draftVal;
 					}
 				}
@@ -700,7 +732,7 @@ export class ListingsService {
 		for (const field of fields) {
 			const oldVal = remote?.[field] ?? null;
 			const newVal = draft[field] ?? null;
-			if (oldVal !== newVal) {
+			if (!sameText(oldVal, newVal)) {
 				await db.insert(listingHistory).values({
 					appId,
 					field,
@@ -726,12 +758,18 @@ export class ListingsService {
 	) {
 		if (fields.length === 0) return;
 		await ListingsService.recordHistory(appId, draft, remote, fields);
+		const saved = Object.fromEntries(fields.map((f) => [f, draft[f]]));
 		if (remote) {
-			await db
-				.update(listings)
-				.set(Object.fromEntries(fields.map((f) => [f, draft[f]])))
-				.where(eq(listings.id, remote.id));
+			await db.update(listings).set(saved).where(eq(listings.id, remote.id));
+		} else {
+			await db.insert(listings).values({
+				...saved,
+				appId,
+				language: draft.language,
+				source: "remote",
+			});
 		}
+		await saveSentTextToVersions(appId, draft.language, saved);
 	}
 
 	/** History rows, the chart marker, remote rows brought up to date, drafts clean. */
@@ -758,8 +796,9 @@ export class ListingsService {
 		}
 
 		// Record history + update remote + mark clean
-		for (const { draft, remote } of batchUpdates) {
+		for (const { changedFields, draft, remote } of batchUpdates) {
 			await ListingsService.recordHistory(appId, draft, remote, LISTING_FIELDS);
+			await saveSentTextToVersions(appId, draft.language, changedFields);
 
 			const live = {
 				fullDesc: draft.fullDesc,
@@ -792,7 +831,12 @@ export class ListingsService {
 			await db
 				.update(listings)
 				.set({ isDirty: false })
-				.where(eq(listings.id, draft.id));
+				.where(
+					and(
+						eq(listings.id, draft.id),
+						stillHolds(listings, LISTING_FIELDS, draft),
+					),
+				);
 		}
 
 		log.info(
