@@ -321,6 +321,34 @@ describe("adding iPhone Duo screenshots", () => {
 		expect(store.duoFiles(PL)).toEqual(["a.png", "b.png", "c.png"]);
 	});
 
+	it("leaves a placement alone that another copy may have made", async () => {
+		const store = setUpStore();
+		await addDuoScreenshots(store.client, {
+			appleAppId: APPLE_APP_ID,
+			files: await files("a.png", "b.png", "c.png"),
+			localizationId: EN,
+		});
+		const source = await listDuoScreenshots(store.client, EN);
+		let placed = 0;
+		store.faults.create = ({ type }) => {
+			if (type !== "appAssetLibraryPlacements") return false;
+			if (++placed === 1) store.place(PL, source[0].imageId);
+			return placed !== 2;
+		};
+		store.faults.status = 503;
+
+		await expect(
+			copyDuoScreenshots(store.client, source, PL),
+		).rejects.toMatchObject({
+			response: {
+				data: { info: expect.stringContaining("still be on the listing: 1") },
+			},
+		});
+
+		// Its own second one is gone, the first may belong to somebody else.
+		expect(store.duoFiles(PL)).toEqual(["a.png"]);
+	});
+
 	it("does not look for a placement that Apple throttled", async () => {
 		const store = setUpStore();
 		store.faults.create = ({ type }) => type === "appAssetLibraryPlacements";
@@ -935,6 +963,7 @@ describe("publishing endpoints with iPhone Duo", () => {
 		const early = await copy();
 		expect(early.status).toBe(502);
 		expect(early.body.data.info).toContain("no image for it yet");
+		expect(store.setTypes(PL)).toEqual([]);
 		expect(store.setFiles(PL, "APP_IPHONE_65")).toEqual([]);
 
 		finish();

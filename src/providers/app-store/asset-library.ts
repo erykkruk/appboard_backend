@@ -263,8 +263,11 @@ interface AddedAssets {
 	/** Images uploaded by this call. A copy has none: its images are in use. */
 	imageIds: string[];
 	placementIds: string[];
-	/** Apple may have made one more placement: nobody could look for it. */
-	unconfirmed?: boolean;
+	/**
+	 * What may be on the listing and is not removed: a placement another call may
+	 * have made, or the image of one that nobody could look for.
+	 */
+	unsure: string[];
 }
 
 /**
@@ -300,7 +303,7 @@ export async function addDuoScreenshots(
 		`apps/${appleAppId}/assetLibrary`,
 	)) as ApiResource;
 
-	const added: AddedAssets = { imageIds: [], placementIds: [] };
+	const added: AddedAssets = { imageIds: [], placementIds: [], unsure: [] };
 	try {
 		for (const file of files) {
 			added.imageIds.push(await uploadLibraryImage(client, library.id, file));
@@ -396,7 +399,7 @@ async function takeBack(
 	return failAfterRollback(
 		err,
 		left.filter(({ type }) => type === PLACEMENT_RESOURCE).length +
-			(added.unconfirmed ? 1 : 0),
+			added.unsure.length,
 	);
 }
 
@@ -419,7 +422,7 @@ export async function copyDuoScreenshots(
 		return 0;
 	}
 
-	const added: AddedAssets = { imageIds: [], placementIds: [] };
+	const added: AddedAssets = { imageIds: [], placementIds: [], unsure: [] };
 	try {
 		await placeImages(
 			client,
@@ -431,7 +434,7 @@ export async function copyDuoScreenshots(
 	} catch (err) {
 		await takeBack(client, added, err);
 	}
-	return added.placementIds.length;
+	return source.length;
 }
 
 /**
@@ -563,9 +566,17 @@ async function placeImages(
 		try {
 			added.placementIds.push((await client.create(request)).id);
 		} catch (err) {
-			added.placementIds.push(
-				await findUnconfirmed(client, localizationId, imageId, added, err),
+			const id = await findUnconfirmed(
+				client,
+				localizationId,
+				imageId,
+				added,
+				err,
 			);
+			// The image of a copy is not ours alone: a second copy of the same
+			// language may have placed it.
+			if (added.imageIds.includes(imageId)) added.placementIds.push(id);
+			else added.unsure.push(id);
 		}
 	}
 }
@@ -588,13 +599,13 @@ async function findUnconfirmed(
 	try {
 		listed = await listDuoScreenshots(client, localizationId);
 	} catch {
-		added.unconfirmed = true;
+		added.unsure.push(imageId);
 		throw err;
 	}
 	const placed = listed
 		.filter((screenshot) => screenshot.imageId === imageId)
 		.map(({ id }) => toPlacementId(id))
-		.find((id) => !added.placementIds.includes(id));
+		.find((id) => ![...added.placementIds, ...added.unsure].includes(id));
 	if (!placed) throw err;
 	return placed;
 }

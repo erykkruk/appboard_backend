@@ -3651,6 +3651,11 @@ export class PublishingService {
 		emptyTarget: ScreenshotSet | undefined,
 		targetLoc: ApiResource,
 	): Promise<number> {
+		// One without an image stops the copy before anything is written.
+		const files = source.screenshots.map((screenshot) => ({
+			fileName: (screenshot.attributes.fileName as string) ?? "screenshot.png",
+			url: PublishingService.screenshotUrl(screenshot),
+		}));
 		const targetSetId =
 			emptyTarget?.id ??
 			(
@@ -3663,16 +3668,15 @@ export class PublishingService {
 
 		const added: AddedToSet = { created: [] };
 		try {
-			for (const screenshot of source.screenshots) {
-				const buffer = await PublishingService.downloadScreenshot(screenshot);
+			for (const { fileName, url } of files) {
+				const buffer = await PublishingService.downloadScreenshot(
+					url,
+					fileName,
+				);
 				await PublishingService.addToScreenshotSet(
 					client,
 					targetSetId,
-					{
-						buffer,
-						fileName:
-							(screenshot.attributes.fileName as string) ?? "screenshot.png",
-					},
+					{ buffer, fileName },
 					added,
 				);
 			}
@@ -3748,23 +3752,22 @@ export class PublishingService {
 		return failAfterRollback(err, left.length + unsure);
 	}
 
-	/** The image of a store screenshot in full size. */
-	private static async downloadScreenshot(
-		screenshot: ApiResource,
-	): Promise<Buffer> {
-		const { fileName, imageAsset } = screenshot.attributes as {
+	private static failDownload(fileName: string, reason: string): never {
+		log.warn({ fileName, reason }, "Screenshot download");
+		throw new Error(`${fileName} could not be downloaded: ${reason}`);
+	}
+
+	/** Where the image of a store screenshot is, in full size. */
+	private static screenshotUrl(screenshot: ApiResource): string {
+		const { fileName = "a screenshot", imageAsset } = screenshot.attributes as {
 			fileName?: string;
 			imageAsset?: { height?: number; templateUrl?: string; width?: number };
 		};
-		const fail = (reason: string): never => {
-			log.warn({ reason, screenshotId: screenshot.id }, "Screenshot download");
-			throw new Error(
-				`${fileName ?? "a screenshot"} could not be downloaded: ${reason}`,
-			);
-		};
-
 		if (!imageAsset?.templateUrl) {
-			return fail("App Store Connect has no image for it yet");
+			return PublishingService.failDownload(
+				fileName,
+				"App Store Connect has no image for it yet",
+			);
 		}
 		const url = imageAsset.templateUrl
 			.replace("{w}", String(imageAsset.width ?? 0))
@@ -3773,8 +3776,20 @@ export class PublishingService {
 
 		// Validate URL scheme to prevent SSRF
 		if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) {
-			return fail("its address is not valid");
+			return PublishingService.failDownload(
+				fileName,
+				"its address is not valid",
+			);
 		}
+		return url;
+	}
+
+	private static async downloadScreenshot(
+		url: string,
+		fileName: string,
+	): Promise<Buffer> {
+		const fail = (reason: string) =>
+			PublishingService.failDownload(fileName, reason);
 
 		// Download the screenshot image with timeout and size limit
 		let response: Response;
