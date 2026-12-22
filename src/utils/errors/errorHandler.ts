@@ -1,6 +1,7 @@
 import Elysia from "elysia";
 import config from "@/config";
 import { ErrorLogService } from "@/modules/system/error-log.service";
+import { errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 
 const log = createLogger("errorHandler");
@@ -9,27 +10,6 @@ const isProd = config.NODE_ENV === "production";
 
 // Client aborts and route-miss noise aren't worth persisting to the DB.
 const NON_PERSISTED_CODES = new Set(["NOT_FOUND", "PARSE"]);
-
-/**
- * Pull a human-readable message out of whatever was thrown. buildError() throws
- * an Elysia status object whose message lives in `.response.data.info`; native
- * errors use `.message`; everything else falls back to a JSON snapshot.
- */
-function extractErrorMessage(error: unknown): string {
-	if (error instanceof Error && error.message) return error.message;
-	const err = error as Record<string, unknown> | null;
-	const response = err?.response as
-		| { code?: string; data?: { info?: string } }
-		| undefined;
-	if (response?.data?.info) return response.data.info;
-	if (response?.code) return response.code;
-	if (typeof err?.message === "string") return err.message;
-	try {
-		return JSON.stringify(error).slice(0, 500);
-	} catch {
-		return String(error);
-	}
-}
 
 export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 	{ as: "global" },
@@ -52,7 +32,7 @@ export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 				code: errCode,
 				context: { elysiaCode: code },
 				level: statusCode >= 500 ? "error" : "warn",
-				message: extractErrorMessage(error),
+				message: errorMessage(error),
 				method,
 				path,
 				statusCode,

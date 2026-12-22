@@ -10,11 +10,13 @@ import { AppEventsService } from "@/modules/tracking/app-events.service";
 import { decryptCredentials } from "@/modules/vault/credentials";
 import { createProvider } from "@/providers";
 import {
+	currentAppInfo,
 	EDITABLE_VERSION_STATES,
 	iosListingVersions,
 	isEditableVersion,
 	versionState,
 } from "@/providers/app-store";
+import { extractAscError } from "@/providers/app-store/asc-errors";
 import { uploadAndCommitAsset } from "@/providers/app-store/asc-upload";
 import { createAppStoreClient } from "@/providers/app-store/client";
 import { isMockCredentials as isAppStoreMockCredentials } from "@/providers/app-store/types";
@@ -32,7 +34,7 @@ import {
 	subscriptionGroups,
 	versionLocalizations,
 } from "@/utils/db/schema";
-import { buildError } from "@/utils/errors";
+import { buildError, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 
 const log = createLogger("publishing-service");
@@ -358,55 +360,6 @@ async function processScreenshot(
 	return { buffer: processed, height: targetH, width: targetW };
 }
 
-interface AscApiError {
-	code?: string;
-	detail?: string;
-	source?: { parameter?: string; pointer?: string };
-	status?: string;
-	title?: string;
-}
-
-/**
- * The ASC client attaches the parsed error body to `err.data`, so read that
- * rather than regex-scraping the message string. Apple often omits `detail` and
- * puts the useful part in `code` (e.g. `ENTITY_ERROR.ATTRIBUTE.REQUIRED`) plus
- * a `source.pointer` naming the offending field — both were being thrown away.
- */
-function ascErrors(err: unknown): AscApiError[] {
-	const data = (err as { data?: { errors?: AscApiError[] } }).data;
-	if (data?.errors?.length) return data.errors;
-
-	if (err instanceof Error) {
-		try {
-			const jsonMatch = err.message.match(/\{[\s\S]*\}/);
-			if (jsonMatch) {
-				const parsed = JSON.parse(jsonMatch[0]) as { errors?: AscApiError[] };
-				if (parsed.errors?.length) return parsed.errors;
-			}
-		} catch {
-			// Not a JSON body — fall through to the raw message.
-		}
-	}
-
-	return [];
-}
-
-function extractAscError(err: unknown): string {
-	const errors = ascErrors(err);
-
-	if (errors.length) {
-		return errors
-			.map((e) => {
-				const field = e.source?.pointer ?? e.source?.parameter;
-				const message = e.detail || e.title || e.code || "Unknown error";
-				return field ? `${message} (${field})` : message;
-			})
-			.join("; ");
-	}
-
-	return err instanceof Error ? err.message : String(err);
-}
-
 const LISTING_FIELDS = [
 	"fullDesc",
 	"keywords",
@@ -432,6 +385,8 @@ export interface PublishAllResult {
 	assets: { published: number };
 	listings: { published: number };
 	report: PublishReportItem[];
+	/** False when it was not asked for, and when a change was refused. */
+	submittedForReview: boolean;
 	versionLocalizations: { errors?: string[]; published: number };
 }
 
@@ -642,23 +597,29 @@ export class PublishingService {
 				return { source: "live" as const, synced: 0 };
 			}
 
-			// Fetch appInfo localizations for title/subtitle
-			const { data: appInfos } = await readAll(
+			// Fetch appInfo localizations for title/subtitle. A version being
+			// prepared has its own app info, next to the one on sale.
+			const { data: infoData } = await readAll(
 				`apps/${app.externalId}/appInfos`,
 			);
-			let infoLocByLang = new Map<string, ApiResource>();
-			if (appInfos?.length) {
-				const latestInfo = appInfos[0] as ApiResource;
+			const appInfos = (infoData ?? []) as ApiResource[];
+			const infoLocsByInfo = new Map<string, Map<string, ApiResource>>();
+			for (const info of appInfos) {
 				const { data: infoLocs } = await readAll(
-					`appInfos/${latestInfo.id}/appInfoLocalizations`,
+					`appInfos/${info.id}/appInfoLocalizations`,
 				);
-				infoLocByLang = new Map(
-					((infoLocs ?? []) as ApiResource[]).map((l) => [
-						l.attributes.locale as string,
-						l,
-					]),
+				infoLocsByInfo.set(
+					info.id,
+					new Map(
+						((infoLocs ?? []) as ApiResource[]).map((l) => [
+							l.attributes.locale as string,
+							l,
+						]),
+					),
 				);
 			}
+			const onSaleInfo =
+				appInfos.find((info) => !isEditableVersion(info)) ?? appInfos[0];
 
 			let synced = 0;
 			const now = new Date();
@@ -693,6 +654,9 @@ export class PublishingService {
 					})
 					.returning();
 
+				const versionInfo = isEditable ? currentAppInfo(appInfos) : onSaleInfo;
+				const infoLocByLang = infoLocsByInfo.get(versionInfo?.id);
+
 				// Fetch localizations for this version
 				const { data: versionLocs } = await readAll(
 					`appStoreVersions/${v.id}/appStoreVersionLocalizations`,
@@ -704,7 +668,7 @@ export class PublishingService {
 					const attrs = loc.attributes;
 					const locale = attrs.locale as string;
 					ascLocales.push(locale);
-					const infoLoc = infoLocByLang.get(locale);
+					const infoLoc = infoLocByLang?.get(locale);
 
 					await db
 						.insert(versionLocalizations)
@@ -1510,6 +1474,10 @@ export class PublishingService {
 			log.warn({ appId, err }, "Could not connect to ASC for publish");
 			return {
 				error: "store_unavailable",
+				errors: dirtyDrafts.map(
+					(draft) =>
+						`${draft.language}: App Store Connect could not be reached`,
+				),
 				published: 0,
 				savedLocally: true,
 			};
@@ -1518,8 +1486,25 @@ export class PublishingService {
 		let published = 0;
 		const errors: string[] = [];
 
+		const remotes = await db
+			.select()
+			.from(versionLocalizations)
+			.where(
+				and(
+					eq(versionLocalizations.versionId, dbVersion.id),
+					eq(versionLocalizations.source, "remote"),
+				),
+			);
+
 		for (const draft of dirtyDrafts) {
-			if (!draft.externalId) continue;
+			if (!draft.externalId) {
+				errors.push(
+					`${draft.language}: this language is not in App Store Connect yet`,
+				);
+				continue;
+			}
+			const remote = remotes.find((r) => r.language === draft.language);
+			let titleRefusal: string | null = null;
 
 			try {
 				// Push version localization fields
@@ -1545,8 +1530,16 @@ export class PublishingService {
 					);
 				}
 
-				// Push title/subtitle via appInfoLocalizations
-				if (draft.title != null || draft.subtitle != null) {
+				// Push title/subtitle via appInfoLocalizations. Only when this draft
+				// changes them: they are shared with everything else that edits the
+				// app info, and a draft always carries a copy of both.
+				const infoAttrs: Record<string, string> = {};
+				if (draft.title != null && draft.title !== remote?.title)
+					infoAttrs.name = draft.title;
+				if (draft.subtitle != null && draft.subtitle !== remote?.subtitle)
+					infoAttrs.subtitle = draft.subtitle;
+
+				if (Object.keys(infoAttrs).length > 0) {
 					try {
 						const { data: versionLoc } = await client.read(
 							`appStoreVersionLocalizations/${draft.externalId}`,
@@ -1560,7 +1553,7 @@ export class PublishingService {
 								`apps/${app.externalId}/appInfos`,
 							);
 							if (appInfos?.length) {
-								const latestInfo = appInfos[0] as ApiResource;
+								const latestInfo = currentAppInfo(appInfos as ApiResource[]);
 								const { data: infoLocs } = await client.readAll(
 									`appInfos/${latestInfo.id}/appInfoLocalizations`,
 								);
@@ -1568,10 +1561,6 @@ export class PublishingService {
 									(l) => l.attributes.locale === locale,
 								);
 								if (infoLoc) {
-									const infoAttrs: Record<string, string> = {};
-									if (draft.title != null) infoAttrs.name = draft.title;
-									if (draft.subtitle != null)
-										infoAttrs.subtitle = draft.subtitle;
 									await client.update(
 										{
 											id: infoLoc.id,
@@ -1580,23 +1569,21 @@ export class PublishingService {
 										{ attributes: infoAttrs },
 									);
 								} else {
-									errors.push(
-										`${draft.language}: Could not find appInfoLocalization for title/subtitle`,
-									);
+									titleRefusal =
+										"Could not find appInfoLocalization for title/subtitle";
 								}
 							}
 						}
 					} catch (err) {
-						const detail = extractAscError(err);
+						titleRefusal = extractAscError(err);
 						log.warn(
-							{ appId, detail, err, language: draft.language },
+							{ appId, detail: titleRefusal, err, language: draft.language },
 							"Failed to push title/subtitle to ASC",
 						);
-						errors.push(`${draft.language} title/subtitle: ${detail}`);
 					}
 				}
 
-				// Update remote copy with draft values
+				// Update remote copy with the values the store accepted
 				await db
 					.update(versionLocalizations)
 					.set({
@@ -1604,11 +1591,12 @@ export class PublishingService {
 						keywords: draft.keywords,
 						marketingUrl: draft.marketingUrl,
 						promotionalText: draft.promotionalText,
-						subtitle: draft.subtitle,
 						supportUrl: draft.supportUrl,
 						syncedAt: new Date(),
-						title: draft.title,
 						whatsNew: draft.whatsNew,
+						...(titleRefusal === null
+							? { subtitle: draft.subtitle, title: draft.title }
+							: {}),
 					})
 					.where(
 						and(
@@ -1617,6 +1605,11 @@ export class PublishingService {
 							eq(versionLocalizations.source, "remote"),
 						),
 					);
+
+				if (titleRefusal !== null) {
+					errors.push(`${draft.language}: title/subtitle: ${titleRefusal}`);
+					continue;
+				}
 
 				// Mark draft as clean
 				await db
@@ -3494,12 +3487,24 @@ export class PublishingService {
 
 		let listingResult: { published: number } = { published: 0 };
 		try {
-			listingResult = await ListingsService.publish(appId);
+			const { failures, published } =
+				await ListingsService.publishDrafts(appId);
+			listingResult = { published };
 			for (const language of dirtyListingLangs) {
-				report.push({ kind: "listing", ref: language, status: "published" });
+				const failure = failures.find((f) => f.language === language);
+				report.push(
+					failure
+						? {
+								error: failure.error,
+								kind: "listing",
+								ref: language,
+								status: "failed",
+							}
+						: { kind: "listing", ref: language, status: "published" },
+				);
 			}
 		} catch (err) {
-			const detail = (err as Error)?.message ?? String(err);
+			const detail = errorMessage(err);
 			log.error({ appId, err: detail }, "Failed to publish listings");
 			for (const language of dirtyListingLangs) {
 				report.push({
@@ -3531,7 +3536,7 @@ export class PublishingService {
 				});
 			}
 		} catch (err) {
-			const detail = (err as Error)?.message ?? String(err);
+			const detail = errorMessage(err);
 			log.error({ appId, err: detail }, "Failed to publish assets");
 			for (const asset of dirtyAssets) {
 				report.push({
@@ -3609,7 +3614,7 @@ export class PublishingService {
 						);
 					}
 				} catch (err) {
-					const detail = (err as Error)?.message ?? String(err);
+					const detail = errorMessage(err);
 					log.error(
 						{ appId, err: detail },
 						"Failed to publish version localizations",
@@ -3626,8 +3631,15 @@ export class PublishingService {
 			}
 		}
 
-		// Submit for review if requested (App Store only)
-		if (options?.submitForReview && app.store.type === "app_store") {
+		const failed = report.filter((r) => r.status === "failed").length;
+
+		// Submit for review if requested (App Store only). Not with a refused
+		// change: Apple would review a version the user did not approve.
+		const submittedForReview =
+			options?.submitForReview === true &&
+			app.store.type === "app_store" &&
+			failed === 0;
+		if (submittedForReview) {
 			await PublishingService.submitForReview(appId);
 		}
 
@@ -3635,7 +3647,7 @@ export class PublishingService {
 			{
 				appId,
 				assetsPublished: assetResult.published,
-				failed: report.filter((r) => r.status === "failed").length,
+				failed,
 				listingsPublished: listingResult.published,
 				versionLocalizationsPublished: versionLocResult.published,
 			},
@@ -3646,6 +3658,7 @@ export class PublishingService {
 			assets: assetResult,
 			listings: listingResult,
 			report,
+			submittedForReview,
 			versionLocalizations: versionLocResult,
 		};
 	}

@@ -5,7 +5,7 @@ import { resolveProviderForApp } from "@/modules/stores/provider-resolver";
 import { AppEventsService } from "@/modules/tracking/app-events.service";
 import { db } from "@/utils/db";
 import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
-import { buildError } from "@/utils/errors";
+import { buildError, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 
 const log = createLogger("listings-service");
@@ -38,6 +38,8 @@ type DraftBatch = {
 	changedFields: Record<string, string | undefined>;
 	remote: ListingRow | undefined;
 };
+
+type PublishFailure = { error: string; language: string };
 
 // Mapping: DB column → AI field name (for translateLocalization)
 const DB_TO_AI_FIELD: Record<string, string> = {
@@ -514,14 +516,29 @@ export class ListingsService {
 		return batchUpdates;
 	}
 
+	/** Publish every dirty draft; an answer without an error means all of them. */
 	static async publish(appId: string) {
+		const { failures, published } = await ListingsService.publishDrafts(appId);
+		if (failures.length > 0) {
+			buildError("storeApiError", {
+				info: failures.map((f) => `${f.language}: ${f.error}`).join("; "),
+			});
+		}
+		return { published };
+	}
+
+	/** Publish every dirty draft and say which languages the store refused. */
+	static async publishDrafts(
+		appId: string,
+	): Promise<{ failures: PublishFailure[]; published: number }> {
 		const app = await ListingsService.getAppWithStore(appId);
 		const provider = resolveProviderForApp(app);
 
 		const batchUpdates = await ListingsService.collectDirtyDrafts(appId);
 		if (batchUpdates.length === 0) {
-			return { published: 0 };
+			return { failures: [], published: 0 };
 		}
+		const failures: PublishFailure[] = [];
 
 		// GP: use single edit+commit for all languages
 		const hasChanges = batchUpdates.some(
@@ -552,17 +569,35 @@ export class ListingsService {
 			// App Store / fallback: update per-language then publish
 			for (const { changedFields, draft } of batchUpdates) {
 				if (Object.keys(changedFields).length > 0) {
-					await provider.updateListing(
-						app.externalId,
-						draft.language,
-						changedFields,
-					);
+					try {
+						await provider.updateListing(
+							app.externalId,
+							draft.language,
+							changedFields,
+						);
+					} catch (err) {
+						// App Store Connect saves each language on its own. The other
+						// stores get one submission for all of them, so stop there.
+						if (app.store.type !== "app_store") throw err;
+						failures.push({
+							error: errorMessage(err),
+							language: draft.language,
+						});
+					}
 				}
 			}
 			await provider.publishListings(app.externalId);
 		}
 
-		return ListingsService.commitPublished(appId, batchUpdates);
+		const refused = new Set(failures.map((f) => f.language));
+		const accepted = batchUpdates.filter((u) => !refused.has(u.draft.language));
+		if (accepted.length === 0) return { failures, published: 0 };
+
+		const { published } = await ListingsService.commitPublished(
+			appId,
+			accepted,
+		);
+		return { failures, published };
 	}
 
 	/**

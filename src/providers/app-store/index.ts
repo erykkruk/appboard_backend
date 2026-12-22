@@ -30,7 +30,9 @@ import type {
 	SubscriptionUpdateData,
 	VersionData,
 } from "@/providers/store-provider";
+import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { extractAscError } from "./asc-errors";
 import { uploadAndCommitAsset } from "./asc-upload";
 import { createAppStoreClient } from "./client";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
@@ -440,6 +442,15 @@ function findEditableVersion(versions: ApiResource[]): ApiResource | null {
 	return versions.find(isEditableVersion) ?? null;
 }
 
+/**
+ * The app info that name and subtitle belong to. While a version is being
+ * prepared an app has two of them, the one on sale and the editable one, and
+ * Apple does not document their order.
+ */
+export function currentAppInfo(appInfos: ApiResource[]): ApiResource {
+	return findEditableVersion(appInfos) ?? appInfos[0];
+}
+
 export class AppStoreProvider implements StoreProvider {
 	private readonly isMock: boolean;
 
@@ -598,7 +609,7 @@ export class AppStoreProvider implements StoreProvider {
 				return [];
 			}
 
-			const latestInfo = appInfos[0] as ApiResource;
+			const latestInfo = currentAppInfo(appInfos as ApiResource[]);
 			const { data: localizations } = await readAll(
 				`appInfos/${latestInfo.id}/appInfoLocalizations`,
 			);
@@ -683,7 +694,7 @@ export class AppStoreProvider implements StoreProvider {
 				throw new Error(`No appInfos found for app ${appId}`);
 			}
 
-			const latestInfo = appInfos[0] as ApiResource;
+			const latestInfo = currentAppInfo(appInfos as ApiResource[]);
 			const { data: localizations } = await readAll(
 				`appInfos/${latestInfo.id}/appInfoLocalizations`,
 			);
@@ -697,6 +708,9 @@ export class AppStoreProvider implements StoreProvider {
 					`No localization found for language ${language} in app ${appId}`,
 				);
 			}
+
+			// One refused part does not stop the other, but the caller must know.
+			const refused: string[] = [];
 
 			// Update appInfoLocalization (title, subtitle, privacyUrl)
 			const infoAttributes: Record<string, unknown> = {};
@@ -719,11 +733,13 @@ export class AppStoreProvider implements StoreProvider {
 						{ appId, fields: Object.keys(infoAttributes), language },
 						"Updated appInfoLocalization",
 					);
-				} catch (_infoErr) {
+				} catch (err) {
+					const fields = Object.keys(infoAttributes);
 					log.warn(
-						{ appId, fields: Object.keys(infoAttributes), language },
-						"Could not update appInfoLocalization (name/subtitle/privacyUrl) - app may not have an editable version. Continuing with version-level fields.",
+						{ appId, err, fields, language },
+						"App Store Connect refused the appInfoLocalization update",
 					);
+					refused.push(`${fields.join(", ")}: ${extractAscError(err)}`);
 				}
 			}
 
@@ -743,57 +759,36 @@ export class AppStoreProvider implements StoreProvider {
 				versionAttributes.supportUrl = data.supportUrl;
 
 			if (Object.keys(versionAttributes).length > 0) {
-				const editableVersion = await this.getEditableVersion(appId);
-
-				if (!editableVersion) {
-					log.warn(
-						{ appId },
-						"No editable app store version found; cannot update version-level fields. Create a new version first.",
-					);
-					return;
-				}
-
-				const { data: versionLocs } = await readAll(
-					`appStoreVersions/${editableVersion.id}/appStoreVersionLocalizations`,
-				);
-
-				const targetVersionLoc = (versionLocs as ApiResource[])?.find(
-					(loc) => loc.attributes.locale === language,
-				);
-
-				if (!targetVersionLoc) {
-					log.warn(
-						{ appId, language },
-						"No version localization found for language; skipping version-level fields",
-					);
-					return;
-				}
-
+				const fields = Object.keys(versionAttributes);
 				try {
+					const versionLocId = await this.editableVersionLocalizationId(
+						appId,
+						language,
+					);
 					await update(
-						{
-							id: targetVersionLoc.id,
-							type: "appStoreVersionLocalizations",
-						},
+						{ id: versionLocId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionAttributes },
 					);
 					log.info(
-						{ appId, fields: Object.keys(versionAttributes), language },
+						{ appId, fields, language },
 						"Updated appStoreVersionLocalization",
 					);
-				} catch (_versionErr) {
+				} catch (err) {
 					log.warn(
-						{ appId, fields: Object.keys(versionAttributes), language },
-						"Could not update appStoreVersionLocalization - version may not be editable.",
+						{ appId, err, fields, language },
+						"App Store Connect refused the appStoreVersionLocalization update",
 					);
+					refused.push(`${fields.join(", ")}: ${extractAscError(err)}`);
 				}
 			}
+
+			if (refused.length > 0) throw new Error(refused.join("; "));
 		} catch (err) {
 			log.error(
 				{ appId, err, language },
 				"Failed to update listing in App Store Connect",
 			);
-			throw err;
+			buildError("storeApiError", { info: extractAscError(err) });
 		}
 	}
 
@@ -2767,6 +2762,33 @@ export class AppStoreProvider implements StoreProvider {
 			default:
 				return ascState?.toLowerCase() ?? "draft";
 		}
+	}
+
+	/** The localization that description, keywords and the like are saved to. */
+	private async editableVersionLocalizationId(
+		appId: string,
+		language: string,
+	): Promise<string> {
+		const version = await this.getEditableVersion(appId);
+		if (!version) {
+			throw new Error(
+				"no version can be edited in App Store Connect. Create a new version first, then publish again",
+			);
+		}
+
+		const { readAll } = await createAppStoreClient(this.credentials);
+		const { data } = await readAll(
+			`appStoreVersions/${version.id}/appStoreVersionLocalizations`,
+		);
+		const localization = (data as ApiResource[])?.find(
+			(loc) => loc.attributes.locale === language,
+		);
+		if (!localization) {
+			throw new Error(
+				`version ${version.attributes.versionString} has no ${language} localization in App Store Connect`,
+			);
+		}
+		return localization.id;
 	}
 
 	private async getEditableVersion(appId: string): Promise<ApiResource | null> {
