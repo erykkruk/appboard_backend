@@ -419,15 +419,21 @@ describe("Settings module", () => {
 			);
 		});
 
-		it("a key saved while the start-up step runs is kept", async () => {
+		it.each([
+			{ isEncrypted: true, title: "encrypted" },
+			{ isEncrypted: false, title: "plain" },
+		])("a key saved $title while the start-up step runs is kept", async ({
+			isEncrypted,
+		}) => {
 			await storePlain(A, "APPLE_ADS_PRIVATE_KEY", "old-key");
 			const { id } = await stored(A, "APPLE_ADS_PRIVATE_KEY");
 
 			let step: Promise<void> | undefined;
 			await db.transaction(async (tx) => {
+				const value = isEncrypted ? encrypt("new-key") : "new-key";
 				await tx
 					.update(settings)
-					.set({ isEncrypted: true, value: encrypt("new-key") })
+					.set({ isEncrypted, value })
 					.where(eq(settings.id, id));
 				// The step still reads the old row and then waits for this one.
 				step = SettingsService.encryptStoredSecrets();
