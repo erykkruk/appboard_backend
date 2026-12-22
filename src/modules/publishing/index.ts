@@ -3,7 +3,7 @@ import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
 import { extractAscError } from "@/providers/app-store/asc-errors";
-import { buildError, errorMessage } from "@/utils/errors";
+import { buildError } from "@/utils/errors";
 import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
@@ -43,7 +43,11 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 			copyFrom,
 			targetLocale,
 		);
-		return { ...result, screenshotsCopied: copyResult.copied };
+		return {
+			...result,
+			screenshotsCopied: copyResult.copied,
+			...(copyResult.error ? { screenshotsCopyError: true } : {}),
+		};
 	} catch {
 		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
 	}
@@ -580,20 +584,25 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 						body.displayType,
 						body.copyLocalizations,
 					);
-					results.push({ copied: result.copied, targetLanguage: target });
+					results.push({ ...result, targetLanguage: target });
 				} catch (err) {
 					firstError ??= err;
 					results.push({
 						copied: 0,
-						error:
-							err instanceof Error ? extractAscError(err) : errorMessage(err),
+						error: extractAscError(err),
 						targetLanguage: target,
 					});
 				}
 			}
 
 			// Nothing worked for any language: that is an error, not "copied 0".
-			if (results.length > 0 && results.every((r) => r.error)) {
+			// With the text option the drafts have the text already, whatever
+			// happened to the screenshots, so then the reasons stay in `results`.
+			if (
+				!body.copyLocalizations &&
+				results.length > 0 &&
+				results.every((r) => r.error && !r.copied)
+			) {
 				const sameReason = new Set(results.map((r) => r.error)).size === 1;
 				if (sameReason && !(firstError instanceof Error)) throw firstError;
 				buildError("storeApiError", {

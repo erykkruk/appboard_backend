@@ -1,3 +1,10 @@
+import { and, type Column, eq, isNull } from "drizzle-orm";
+
+/** The store does not tell a text that was never set from an empty one. */
+export function sameText(a: unknown, b: unknown): boolean {
+	return (a ?? "") === (b ?? "");
+}
+
 /**
  * A draft row is a full copy of the store text. When the store text changes
  * underneath it, only the fields the user edited may stay as they are: every
@@ -15,10 +22,25 @@ export function untouchedFields<Field extends string>(
 	const moved: Partial<Record<Field, string | null>> = {};
 	for (const field of fields) {
 		const next = (after[field] ?? null) as string | null;
-		const previous = before[field] ?? null;
-		if (next !== previous && (draft[field] ?? null) === previous) {
+		if (!sameText(next, before[field]) && sameText(draft[field], before[field]))
 			moved[field] = next;
-		}
 	}
 	return moved;
+}
+
+/**
+ * Matches a draft row only while it holds the text that was sent. A publish
+ * takes a while, and an edit saved in the meantime must stay pending.
+ */
+export function stillHolds<Field extends string>(
+	table: Record<Field, Column>,
+	fields: readonly Field[],
+	sent: Record<Field, string | null>,
+) {
+	return and(
+		...fields.map((field) => {
+			const value = sent[field];
+			return value === null ? isNull(table[field]) : eq(table[field], value);
+		}),
+	);
 }
