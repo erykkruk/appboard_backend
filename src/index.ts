@@ -30,6 +30,7 @@ import { feedbackController } from "@/modules/feedback";
 import { groupAsoProfileController } from "@/modules/group-aso-profile";
 import { historyController } from "@/modules/history";
 import { listingsController } from "@/modules/listings";
+import { mcpController } from "@/modules/mcp";
 import { overviewController } from "@/modules/overview";
 import {
 	privacyDeclarationController,
@@ -85,6 +86,9 @@ export const app = new Elysia()
 	.use(feedbackController)
 	// Public ASO check-up ingest (free tool) — also pre-auth-guard.
 	.use(publicReportsController)
+	// Hosted MCP server for AI agents: checks the API key itself and answers in
+	// its own format. The return type is spelled out because `app` includes this.
+	.use(mcpController((request): Promise<Response> => app.handle(request)))
 	.use(authGuard)
 	.group("/api", (app) =>
 		app
