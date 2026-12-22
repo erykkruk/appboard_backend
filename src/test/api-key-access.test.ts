@@ -60,6 +60,7 @@ const OPEN_MUTATIONS = [
 ];
 
 const CLOSED_READS = [
+	"GET /api/ai/chat-history",
 	"GET /api/apps/:appId/publishing/versions/:versionId/review-detail",
 	"GET /api/apps/:appId/purchases/:purchaseId",
 	"GET /api/apps/:appId/purchases/:purchaseId/review-info",

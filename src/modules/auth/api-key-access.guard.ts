@@ -95,6 +95,8 @@ const CLOSED_READS = new Set([
 	`${APP_ROUTE}/purchases/:purchaseId/review-info`,
 	`${APP_ROUTE}/subscription-groups/:groupId`,
 	`${APP_ROUTE}/subscription-groups/:groupId/review-info`,
+	// What people write to the planner, the App Review sign-in included
+	"/api/ai/chat-history",
 	// Learns what the account may do by creating a product in the store
 	`${APP_ROUTE}/purchases/capabilities`,
 	// For the person who runs the server
