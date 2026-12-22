@@ -10,6 +10,7 @@ import {
 import { eq, like } from "drizzle-orm";
 import { Elysia, t } from "elysia";
 import config from "@/config";
+import { auth } from "@/config/auth";
 import { systemController } from "@/modules/system";
 import { ErrorLogService } from "@/modules/system/error-log.service";
 import { db } from "@/utils/db";
@@ -149,6 +150,29 @@ describe("System logs", () => {
 				userId: null,
 				workspaceId: null,
 			});
+		});
+	});
+
+	it("leaves the request body to routes that read it themselves", async () => {
+		const raw = new Elysia()
+			.use(errorHandler)
+			.all("/api/auth/*", ({ request }) => auth.handler(request))
+			.post("/raw", ({ request }) => request.text());
+
+		const text = await raw.handle(
+			new Request("http://localhost/raw", json({ title: "sample-h" })),
+		);
+		expect(await text.text()).toBe('{"title":"sample-h"}');
+
+		const signIn = await raw.handle(
+			new Request(
+				"http://localhost/api/auth/sign-in/email",
+				json({ email: "nobody@example.test", password: "wrong-password" }),
+			),
+		);
+		expect(signIn.status).toBe(401);
+		expect(await signIn.json()).toMatchObject({
+			code: "INVALID_EMAIL_OR_PASSWORD",
 		});
 	});
 

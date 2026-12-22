@@ -10,6 +10,9 @@ const isProd = config.NODE_ENV === "production";
 // Client aborts and route-miss noise aren't worth persisting to the DB.
 const NON_PERSISTED_CODES = new Set(["NOT_FOUND", "PARSE"]);
 
+/** Set by the auth guard; absent on public routes and without a session. */
+type GuardContext = { userId?: string | null; workspaceId?: string | null };
+
 /** Names of the properties a schema declares, at any depth. */
 function declaredFields(
 	schema: unknown,
@@ -73,12 +76,6 @@ export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 			path = undefined;
 		}
 
-		// Set by the auth guard; absent on public routes and without a session.
-		const { userId, workspaceId } = ctx as {
-			userId?: string | null;
-			workspaceId?: string | null;
-		};
-
 		// Persist any >= 400 (except NOT_FOUND/PARSE noise) to our DB so failures
 		// are visible without SSH. Fire-and-forget + secret-scrubbed in the service.
 		const persist = (statusCode: number, errCode: string) => {
@@ -92,8 +89,11 @@ export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 					method,
 					path,
 					statusCode,
-					userId,
-					workspaceId,
+					// Read one by one: Elysia scans the source of this hook, and a bare
+					// `ctx` down here would make it consume the body of every request
+					// before routes that read it themselves (/api/auth/*).
+					userId: (ctx as GuardContext).userId,
+					workspaceId: (ctx as GuardContext).workspaceId,
 				});
 			} catch (err) {
 				// Logging must never replace the answer to the client.

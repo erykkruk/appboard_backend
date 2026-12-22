@@ -301,7 +301,7 @@ describe("Settings module", () => {
 			return rows.find((row) => row.key === key);
 		};
 
-		/** Write a row directly, the way it can be found in an existing database. */
+		/** Write a row directly, without the service. */
 		const storePlain = async (workspaceId: string, key: string, value = "") => {
 			await cleanupSettings([key], workspaceId);
 			await db
