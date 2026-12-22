@@ -350,25 +350,20 @@ describe("Listings import/export", () => {
 		});
 
 		it("keeps the store text of the columns a file does not have", async () => {
-			const before = await app
-				.handle(
-					authRequest(`http://localhost/api/apps/${appId}/listings/en-US`),
-				)
-				.then((r) => r.json());
-
-			await importFile(
-				"language,title\nen-US,Only a title",
-				"t.csv",
-				"text/csv",
-			);
-
-			const { draft } = await app
-				.handle(
-					authRequest(`http://localhost/api/apps/${appId}/listings/en-US`),
-				)
-				.then((r) => r.json());
-			expect(draft.title).toBe("Only a title");
+			const read = () =>
+				app
+					.handle(
+						authRequest(`http://localhost/api/apps/${appId}/listings/de-DE`),
+					)
+					.then((r) => r.json());
+			const before = await read();
+			expect(before.draft).toBeFalsy();
 			expect(before.remote.fullDesc).toBeTruthy();
+
+			await importFile("language,title\nde-DE,Nur Titel", "t.csv", "text/csv");
+
+			const { draft } = await read();
+			expect(draft.title).toBe("Nur Titel");
 			expect(draft.fullDesc).toBe(before.remote.fullDesc);
 		});
 
