@@ -327,11 +327,16 @@ export class ListingsService {
 		return { synced: fetched.length };
 	}
 
-	/** A version draft reached the store: the listing has the same text now. */
+	/**
+	 * A version draft reached the store: the listing has the same text now.
+	 * `draftBefore` is the listing draft at the start of the publish: what was
+	 * edited since then is newer than the text that was sent.
+	 */
 	static async saveSentVersionText(
 		appId: string,
 		language: string,
 		sent: Parameters<typeof toListingText>[0],
+		draftBefore?: ListingRow | null,
 	) {
 		const text = toListingText(sent);
 		if (Object.keys(text).length === 0) return;
@@ -342,7 +347,7 @@ export class ListingsService {
 			.set(text)
 			.where(eq(listings.id, remote.id))
 			.returning();
-		await ListingsService.moveUntouchedDraftFields(remote, after);
+		await ListingsService.moveUntouchedDraftFields(remote, after, draftBefore);
 	}
 
 	/**
@@ -352,6 +357,7 @@ export class ListingsService {
 	private static async moveUntouchedDraftFields(
 		before: ListingRow | undefined,
 		after: ListingRow,
+		draftBefore?: ListingRow | null,
 	) {
 		const [draft] = await db
 			.select()
@@ -366,11 +372,26 @@ export class ListingsService {
 			.limit(1);
 		if (!draft) return;
 
-		const base = draft.isDirty ? before : draft;
-		if (!base) return;
-		const moved = untouchedFields(LISTING_FIELDS, draft, base, after);
-		if (Object.keys(moved).length > 0) {
-			await db.update(listings).set(moved).where(eq(listings.id, draft.id));
+		// A draft can be older than the first sync: what it leaves empty was never
+		// compared with the store.
+		const base = draft.isDirty ? (before ?? {}) : draft;
+		const fields = LISTING_FIELDS.filter(
+			(f) => !draftBefore?.isDirty || sameText(draft[f], draftBefore[f]),
+		);
+		const moved = untouchedFields(fields, draft, base, after);
+		const text = { ...draft, ...moved };
+		const isDirty =
+			draft.isDirty && LISTING_FIELDS.some((f) => !sameText(text[f], after[f]));
+		if (Object.keys(moved).length > 0 || isDirty !== draft.isDirty) {
+			await db
+				.update(listings)
+				.set({ ...moved, isDirty })
+				.where(
+					and(
+						eq(listings.id, draft.id),
+						stillHolds(listings, LISTING_FIELDS, draft),
+					),
+				);
 		}
 	}
 
@@ -747,9 +768,9 @@ export class ListingsService {
 	}
 
 	/**
-	 * The part of a refused language that the store took all the same. Without
-	 * it our copy of the store would be behind, and taking such a change back
-	 * would look like nothing to send.
+	 * What the store took, also of a language it refused in part. Without it our
+	 * copy of the store would be behind, and taking such a change back would look
+	 * like nothing to send.
 	 */
 	private static async recordSavedFields(
 		appId: string,
@@ -759,11 +780,13 @@ export class ListingsService {
 		if (fields.length === 0) return;
 		await ListingsService.recordHistory(appId, draft, remote, fields);
 		const saved = Object.fromEntries(fields.map((f) => [f, draft[f]]));
+		const live = { ...saved, syncedAt: new Date() };
 		if (remote) {
-			await db.update(listings).set(saved).where(eq(listings.id, remote.id));
+			await db.update(listings).set(live).where(eq(listings.id, remote.id));
 		} else {
+			// The next diff is measured against this row.
 			await db.insert(listings).values({
-				...saved,
+				...live,
 				appId,
 				language: draft.language,
 				source: "remote",
@@ -796,45 +819,24 @@ export class ListingsService {
 		}
 
 		// Record history + update remote + mark clean
-		for (const { changedFields, draft, remote } of batchUpdates) {
-			await ListingsService.recordHistory(appId, draft, remote, LISTING_FIELDS);
-			await saveSentTextToVersions(appId, draft.language, changedFields);
-
-			const live = {
-				fullDesc: draft.fullDesc,
-				keywords: draft.keywords,
-				marketingUrl: draft.marketingUrl,
-				privacyUrl: draft.privacyUrl,
-				promoText: draft.promoText,
-				shortDesc: draft.shortDesc,
-				supportUrl: draft.supportUrl,
-				syncedAt: new Date(),
-				title: draft.title,
-				videoUrl: draft.videoUrl,
-				whatsNew: draft.whatsNew,
-			};
-			if (remote) {
-				await db.update(listings).set(live).where(eq(listings.id, remote.id));
-			} else if (options.manual) {
-				// No store sync will ever create the remote row for an app we
-				// cannot read back, so what the user pasted becomes the baseline
-				// the next diff is measured against.
-				await db.insert(listings).values({
-					...live,
-					appId,
-					isDirty: false,
-					language: draft.language,
-					source: "remote",
-				});
-			}
+		for (const batch of batchUpdates) {
+			// By hand the whole text went into the store, through the API only what
+			// the draft changes.
+			await ListingsService.recordSavedFields(
+				appId,
+				batch,
+				LISTING_FIELDS.filter(
+					(field) => options.manual || field in batch.changedFields,
+				),
+			);
 
 			await db
 				.update(listings)
 				.set({ isDirty: false })
 				.where(
 					and(
-						eq(listings.id, draft.id),
-						stillHolds(listings, LISTING_FIELDS, draft),
+						eq(listings.id, batch.draft.id),
+						stillHolds(listings, LISTING_FIELDS, batch.draft),
 					),
 				);
 		}
@@ -1262,7 +1264,7 @@ export class ListingsService {
 		return [...languages];
 	}
 
-	private static async getAppWithStore(appId: string) {
+	static async getAppWithStore(appId: string) {
 		const result = await db
 			.select({ app: apps, store: stores })
 			.from(apps)
