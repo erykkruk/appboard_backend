@@ -824,17 +824,24 @@ export class AuditService {
 	): Promise<
 		(AuditResult & { changedFields: string[]; language: string }) | null
 	> {
-		const draftRows = await db
+		const rows = await db
 			.select()
 			.from(listings)
-			.where(and(eq(listings.appId, appId), eq(listings.source, "draft")));
-
-		// The draft of another language says nothing about this market.
-		const draftRow = pickListingForMarket(
-			draftRows,
+			.where(eq(listings.appId, appId));
+		const draftRows = rows.filter((r) => r.source === "draft");
+		const { country } = storeApp;
+		const shown = pickListingForMarket(
+			rows.filter((r) => r.source === "remote"),
 			language,
-			storeApp.country,
+			country,
 		);
+		// The draft of the listing this market reads. An app without a listing in
+		// the language of the market shows its main one there.
+		const draftRow = shown
+			? draftRows.find((r) => r.language === shown.language)
+			: (pickListingForMarket(draftRows, language, country) ??
+				pickListingForMarket(draftRows, "en-US", "us") ??
+				draftRows[0]);
 		if (!draftRow) return null;
 
 		const changedFields: string[] = [];

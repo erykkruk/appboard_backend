@@ -337,6 +337,52 @@ describe("app audit", () => {
 		await waitForReady(appId);
 	});
 
+	it("scores the draft of the listing a market shows", async () => {
+		stubItunes();
+		const { appId, storeId } = await seedApp(getTestWorkspaceId());
+		storeIds.push(storeId);
+		const audited = async (country: string, rows: [string, string][]) => {
+			await db.delete(listings).where(eq(listings.appId, appId));
+			await db.insert(listings).values(
+				rows.map(([source, language]) => ({
+					appId,
+					language,
+					source,
+					title: `Pomo ${language}`,
+				})),
+			);
+			const { draft, language } = await AuditService.forApp(
+				appId,
+				getTestWorkspaceId(),
+				{ country },
+			);
+			return { draft: draft !== null, language };
+		};
+		// The store shows en-US there, and nobody changed that one.
+		expect(
+			await audited("us", [
+				["remote", "en-GB"],
+				["remote", "en-US"],
+				["draft", "en-GB"],
+			]),
+		).toEqual({ draft: false, language: "en-US" });
+		// No listing in the language of the market: the main one is shown.
+		expect(
+			await audited("pl", [
+				["remote", "de-DE"],
+				["remote", "en-US"],
+				["draft", "de-DE"],
+				["draft", "en-US"],
+			]),
+		).toEqual({ draft: true, language: "en-US" });
+		expect(
+			await audited("us", [
+				["remote", "de-DE"],
+				["draft", "de-DE"],
+			]),
+		).toEqual({ draft: true, language: "de-DE" });
+	});
+
 	it("takes proposals from the audit that speaks the wanted language", async () => {
 		const { appId, storeId } = await seedApp(getTestWorkspaceId());
 		storeIds.push(storeId);
