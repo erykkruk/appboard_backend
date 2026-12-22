@@ -14,7 +14,7 @@ import {
 } from "@/test/setup";
 import { seedTestApp, seedTestStore } from "@/test/test-helpers";
 import { db } from "@/utils/db";
-import { listings } from "@/utils/db/schema";
+import { listingHistory, listings } from "@/utils/db/schema";
 
 const BASE = "http://localhost/api";
 const FAKE_APP_ID = "00000000-0000-0000-0000-0000000000aa";
@@ -209,7 +209,7 @@ describe("Listings diffs", () => {
 
 	// ── Test 5: Multiple languages ────────────────────────────────
 
-	it("drops a language the store does not have once its texts are cleared", async () => {
+	it("drops a language that never was in the store once its texts are cleared", async () => {
 		await resetListings(appIdA);
 		await insertRemote(appIdA, "en-US", { title: "Remote Title" });
 		const save = async (language: string, data: object) => {
@@ -239,6 +239,14 @@ describe("Listings diffs", () => {
 		expect(await save("de", { shortDesc: "" })).toBe(0);
 		// The editor starts a language without texts.
 		expect(await save("fr-FR", {})).toBe(1);
+		// Published, and not synced yet: the store has it.
+		await db.insert(listingHistory).values({
+			appId: appIdA,
+			field: "title",
+			language: "it",
+			newValue: "Titolo",
+		});
+		expect(await save("it", { title: "" })).toBe(1);
 		// Clearing a text the store has is a change to publish.
 		expect(await save("en-US", { title: "" })).toBe(1);
 	});

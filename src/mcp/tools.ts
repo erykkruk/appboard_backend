@@ -958,11 +958,20 @@ export const tools: RegisteredTool[] = [
 			const languages = [
 				...new Set(listings.map((row) => row.language)),
 			].sort();
-			if (!live && PUBLISHED_FIELDS.every((field) => !listing[field])) {
+			const cleared =
+				PUBLISHED_FIELDS.some((field) => saved[field] === "") &&
+				PUBLISHED_FIELDS.every((field) => !listing[field]);
+			// AppBoard drops a cleared language, unless the store may have it.
+			const kept =
+				!cleared ||
+				(await api.listings.get().then(unwrap)).listings.some(
+					(l) => l.language === language,
+				);
+			if (!kept) {
 				return {
 					language,
 					status:
-						"Removed. The store does not have this language and no text of it is left in AppBoard.",
+						"Removed. The language was never published and has no text left in AppBoard.",
 					...replacedDraft(draft, live, saved),
 				};
 			}
@@ -975,7 +984,9 @@ export const tools: RegisteredTool[] = [
 					),
 				),
 				saved: names,
-				status: "Saved as a draft. Not published.",
+				status: cleared
+					? "Saved as a draft. Not published. This does not remove the language: it is in the store, and a publish sends empty texts. The user deletes a language in App Store Connect or the Play Console."
+					: "Saved as a draft. Not published.",
 				...replacedDraft(draft, live, saved),
 				...olderTexts(draft, live, names),
 				...(names.some((name) => TRANSLATION_SETTINGS.includes(name)) && {
@@ -992,7 +1003,7 @@ export const tools: RegisteredTool[] = [
 					notSavedNote: "This store has no place for these fields.",
 				}),
 				...(!languages.includes(language) && {
-					newLanguage: `The app had no ${language} listing before. Check the code, a store refuses one it does not know: the app has ${languages.join(", ") || "none"}. To remove the language again, save its texts empty.`,
+					newLanguage: `The app had no ${language} listing before. Check the code, a store refuses one it does not know: the app has ${languages.join(", ") || "none"}. To remove the language before it is published, save its texts empty.`,
 				}),
 			};
 		},
@@ -1081,10 +1092,11 @@ export const tools: RegisteredTool[] = [
 			"Use when one language is finished and the others should follow: " +
 			"AppBoard's AI translates every listing field from it into all other " +
 			"languages of the app and saves drafts. Read changes_get first: " +
-			"unpublished drafts in those languages are replaced, and the answer " +
-			"gives them back only when every language worked. Fields marked as " +
-			"do-not-translate are copied. Needs an OpenRouter key and takes some " +
-			"seconds per language.",
+			"unpublished drafts in those languages are replaced. The answer gives " +
+			"them back only when every language worked, and long ones only for a " +
+			"few languages, so read what must be kept with listings_list first. " +
+			"Fields marked as do-not-translate are copied. Needs an OpenRouter " +
+			"key and takes some seconds per language.",
 		effect: "rewrite",
 		failureNote:
 			"Some languages may already be replaced. Read changes_get before you try again.",
@@ -1137,7 +1149,7 @@ export const tools: RegisteredTool[] = [
 			const olderSource = olderFields(
 				old(input.language, "draft"),
 				old(input.language, "remote"),
-			);
+			).filter((field) => LISTING_TEXTS.some((text) => text === field));
 			const tooLong = drafts.flatMap((row) =>
 				tooLongFields(app.platform, row).map((field) => ({
 					...field,
@@ -1165,7 +1177,10 @@ export const tools: RegisteredTool[] = [
 					alsoPendingNote: ALSO_PENDING_NOTE,
 				}),
 				...(replaced.length > 0 && {
-					replacedDraftNote: `${REPLACED_NOTE} notShown = replaced as well, but too much for this answer.`,
+					replacedDraftNote:
+						room < 0
+							? `${REPLACED_NOTE} notShown = replaced as well, but too much for this answer.`
+							: REPLACED_NOTE,
 					replacedDrafts: replaced,
 				}),
 			};

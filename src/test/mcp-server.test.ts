@@ -652,26 +652,39 @@ describe("MCP server", () => {
 		expect(await list({ details: true, language: "pl" })).toHaveLength(2);
 	});
 
-	it("says that a language without any text left is gone", async () => {
-		const save = async (listing: object) => {
+	it("says whether a language without any text left is gone", async () => {
+		const save = async (sent: object, listing: object, kept: boolean) => {
+			let saved = false;
 			const { first } = await callTool(
 				"listings_update_draft",
-				{ appId: APP_ID, language: "de", title: "" },
+				{ appId: APP_ID, language: "de", ...sent },
 				(path) => {
-					if (path.startsWith("PUT")) return { body: { listing } };
-					return path.endsWith("/listings")
-						? { body: { listings: [] } }
-						: {
-								body: {
-									app: { platform: "ios", store: { type: "app_store" } },
-								},
-							};
+					if (path.startsWith("PUT")) {
+						saved = true;
+						return { body: { listing } };
+					}
+					if (!path.endsWith("/listings")) {
+						const app = { platform: "ios", store: { type: "app_store" } };
+						return { body: { app } };
+					}
+					const row = { isDirty: true, language: "de", source: "draft" };
+					return { body: { listings: saved && !kept ? [] : [row] } };
 				},
 			);
 			return JSON.parse(first).status as string;
 		};
-		expect(await save({ fullDesc: null, title: "" })).toContain("Removed");
-		expect(await save({ fullDesc: "Text", title: "" })).toContain("Saved");
+		const empty = { fullDesc: null, title: "" };
+		expect(await save({ title: "" }, empty, false)).toStartWith("Removed");
+		// In the store: an empty text is one more change to publish.
+		expect(await save({ title: "" }, empty, true)).toContain("does not remove");
+		const text = { fullDesc: "Text", title: "" };
+		expect(await save({ title: "" }, text, true)).toBe(
+			"Saved as a draft. Not published.",
+		);
+		// Settings of a language that has no texts yet.
+		expect(
+			await save({ translationInstructions: "Informal" }, empty, true),
+		).toBe("Saved as a draft. Not published.");
 	});
 
 	it("filters reviews by day and by stars", async () => {
