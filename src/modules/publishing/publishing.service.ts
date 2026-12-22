@@ -2770,6 +2770,7 @@ export class PublishingService {
 
 			const partWidth = Math.floor(imgWidth / parts);
 			const screenshotIds: string[] = [];
+			const addedAssets: typeof existingAssets = [];
 
 			for (let i = 0; i < parts; i++) {
 				const left = i * partWidth;
@@ -2801,25 +2802,19 @@ export class PublishingService {
 				);
 
 				screenshotIds.push(asset.externalId ?? asset.id);
+				addedAssets.push(asset);
 			}
 
 			// Reorder if insertAt specified
 			if (insertAt !== undefined && existingCount > 0) {
-				const existingIds = existingAssets
-					.sort((a, b) => a.sortOrder - b.sortOrder)
-					.map((a) => a.externalId ?? a.id);
-				const finalOrder = [
-					...existingIds.slice(0, insertAt),
-					...screenshotIds,
-					...existingIds.slice(insertAt),
-				];
-
-				const reorderItems = finalOrder.map((extId, idx) => {
-					const asset = existingAssets.find(
-						(a) => (a.externalId ?? a.id) === extId,
-					);
-					return { id: asset?.id ?? extId, sortOrder: idx };
-				});
+				const inOrder = existingAssets.sort(
+					(a, b) => a.sortOrder - b.sortOrder,
+				);
+				const reorderItems = [
+					...inOrder.slice(0, insertAt),
+					...addedAssets,
+					...inOrder.slice(insertAt),
+				].map((asset, idx) => ({ id: asset.id, sortOrder: idx }));
 				await AssetsService.reorder(reorderItems);
 			}
 
