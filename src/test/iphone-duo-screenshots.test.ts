@@ -21,6 +21,7 @@ import {
 	isDuoScreenshotId,
 	isDuoScreenshotSetId,
 	listDuoScreenshots,
+	removeDuoScreenshot,
 	resolveDuoGroup,
 } from "@/providers/app-store/asset-library";
 import * as ascClient from "@/providers/app-store/client";
@@ -347,6 +348,16 @@ describe("adding iPhone Duo screenshots", () => {
 
 		// Its own second one is gone, the first may belong to somebody else.
 		expect(store.duoFiles(PL)).toEqual(["a.png"]);
+
+		store.faults.create = undefined;
+		await expect(copyDuoScreenshots(store.client, source, PL)).rejects.toThrow(
+			"already has 1 of 3 screenshots",
+		);
+		for (const { id } of await listDuoScreenshots(store.client, PL))
+			await removeDuoScreenshot(store.client, id);
+		expect(await copyDuoScreenshots(store.client, source, PL)).toBe(3);
+		// All of them are there: nothing to do and nothing to report.
+		expect(await copyDuoScreenshots(store.client, source, PL)).toBe(0);
 	});
 
 	it("does not look for a placement that Apple throttled", async () => {

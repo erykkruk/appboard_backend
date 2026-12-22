@@ -406,7 +406,8 @@ async function takeBack(
 /**
  * Puts the source language's Duo screenshots on the target language. The images
  * are already in the library, so nothing is downloaded or uploaded again.
- * A target that has Duo screenshots is left alone, like the set-based copy does.
+ * A target that has Duo screenshots is left alone, like the set-based copy does,
+ * and the call fails when these are only a part of the source's.
  */
 export async function copyDuoScreenshots(
 	client: ApiClient,
@@ -419,6 +420,17 @@ export async function copyDuoScreenshots(
 			{ targetLocalizationId },
 			"Target already has iPhone Duo screenshots, skipping",
 		);
+		const wanted = new Set(source.map(({ imageId }) => imageId));
+		const present = new Set(target.map(({ imageId }) => imageId));
+		// A part of the same screenshots is what a failed copy can leave behind.
+		if (
+			present.size < wanted.size &&
+			[...present].every((imageId) => wanted.has(imageId))
+		) {
+			throw new Error(
+				`this language already has ${present.size} of ${wanted.size} screenshots, delete them and copy again`,
+			);
+		}
 		return 0;
 	}
 
