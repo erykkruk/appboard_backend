@@ -1,8 +1,8 @@
 import { eq } from "drizzle-orm";
 import Elysia from "elysia";
 import config from "@/config";
-import type { ApiKeyAccess } from "@/config/const";
 import { auth } from "@/config/auth";
+import type { ApiKeyAccess } from "@/config/const";
 import { db } from "@/utils/db";
 import { workspaceMembers } from "@/utils/db/schema";
 import { buildError } from "@/utils/errors";
