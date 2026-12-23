@@ -14,6 +14,7 @@ export const errors = {
 	},
 	mailUnavailable: { code: "MAIL_UNAVAILABLE", status: 503 },
 	notFound: { code: "NOT_FOUND", status: 404 },
+	publishRunning: { code: "PUBLISH_RUNNING", status: 409 },
 	rateLimitExceeded: { code: "RATE_LIMIT_EXCEEDED", status: 429 },
 	somethingWentWrong: { code: "SOMETHING_WENT_WRONG", status: 500 },
 	storeApiError: { code: "STORE_API_ERROR", status: 502 },
