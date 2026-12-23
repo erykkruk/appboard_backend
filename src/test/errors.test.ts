@@ -50,6 +50,7 @@ describe("Error utilities", () => {
 			"invalidScreenshotDimensions",
 			"mailUnavailable",
 			"notFound",
+			"publishRunning",
 			"rateLimitExceeded",
 			"somethingWentWrong",
 			"storeApiError",

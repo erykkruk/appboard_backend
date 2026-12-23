@@ -185,7 +185,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 					skipLeftovers: t.Optional(
 						t.Boolean({
 							description:
-								"Leave out the App Store listing drafts that were saved before AppBoard 0.30.5; the answer names their languages in `leftovers`",
+								"Leave out the App Store listing texts that were saved before AppBoard 0.30.5; the answer names their languages in `leftovers`",
 						}),
 					),
 					submitForReview: t.Optional(t.Boolean()),

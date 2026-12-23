@@ -6,6 +6,23 @@ export function sameText(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * What a publish of this draft sends: the texts that differ from the store. A
+ * field the draft does not set is not known, so it is left alone.
+ */
+export function changedText<Field extends string>(
+	fields: readonly Field[],
+	draft: Partial<Record<Field, string | null>>,
+	store: Partial<Record<Field, string | null>> | undefined,
+): Partial<Record<Field, string>> {
+	const text: Partial<Record<Field, string>> = {};
+	for (const field of fields) {
+		const next = draft[field];
+		if (next != null && !sameText(next, store?.[field])) text[field] = next;
+	}
+	return text;
+}
+
+/**
  * A draft row is a full copy of the store text. When the store text changes
  * underneath it, only the fields the user edited may stay as they are: every
  * other field follows the store, so a later publish cannot send an old copy.
