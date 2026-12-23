@@ -3,6 +3,7 @@ import {
 	isPublicStore,
 	resolveProviderForApp,
 } from "@/modules/stores/provider-resolver";
+import { IPHONE_DUO_DISPLAY_TYPE } from "@/providers/app-store/asset-library";
 import { db } from "@/utils/db";
 import { apps, assets, listings, stores } from "@/utils/db/schema";
 import { buildError } from "@/utils/errors";
@@ -96,6 +97,17 @@ export class AssetsService {
 				totalSynced++;
 			}
 		}
+
+		// Duo rows used to be stored under Apple's raw name, from the set that
+		// shows the placements a second time.
+		await db
+			.delete(assets)
+			.where(
+				and(
+					eq(assets.appId, appId),
+					eq(assets.deviceType, IPHONE_DUO_DISPLAY_TYPE),
+				),
+			);
 
 		// Update app iconUrl from synced icon asset
 		const [iconAsset] = await db

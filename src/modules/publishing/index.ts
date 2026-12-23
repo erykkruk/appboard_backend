@@ -2,8 +2,13 @@ import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
-import { extractAscError } from "@/providers/app-store/asc-errors";
-import { buildError } from "@/utils/errors";
+import {
+	ASC_NOT_ANSWERING,
+	extractAscError,
+	isAscOutage,
+	MAX_ASC_OUTAGES,
+} from "@/providers/app-store/asc-errors";
+import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
@@ -34,7 +39,13 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 	versionId: string,
 	copyFrom: string | undefined,
 	targetLocale: string,
-): Promise<T & { screenshotsCopied?: number; screenshotsCopyError?: boolean }> {
+): Promise<
+	T & {
+		screenshotsCopied?: number;
+		screenshotsCopyError?: boolean;
+		screenshotsCopyReason?: string;
+	}
+> {
 	if (!copyFrom) return result;
 	try {
 		const copyResult = await PublishingService.copyScreenshots(
@@ -46,10 +57,20 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 		return {
 			...result,
 			screenshotsCopied: copyResult.copied,
-			...(copyResult.error ? { screenshotsCopyError: true } : {}),
+			...(copyResult.error
+				? {
+						screenshotsCopyError: true,
+						screenshotsCopyReason: copyResult.error,
+					}
+				: {}),
 		};
-	} catch {
-		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
+	} catch (err) {
+		return {
+			...result,
+			screenshotsCopied: 0,
+			screenshotsCopyError: true,
+			screenshotsCopyReason: errorMessage(err),
+		};
 	}
 }
 
@@ -364,16 +385,16 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.get(
 		"/:appId/publishing/versions/:versionId/screenshots",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.getVersionScreenshots(
-				params.appId,
-				params.versionId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.getVersionScreenshots(params.appId, params.versionId),
 			);
 		},
 		{
 			detail: {
-				description: "Get iPhone screenshots for a specific App Store version",
+				description:
+					"Get iPhone and iPhone Duo screenshots for a specific App Store version",
 				tags: ["Publishing"],
 			},
 			params: t.Object({
@@ -582,8 +603,17 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 				targetLanguage: string;
 			}[] = [];
 			let firstError: unknown;
+			let outages = 0;
 			for (const target of targets) {
 				if (!target || target === body.sourceLanguage) continue;
+				if (outages >= MAX_ASC_OUTAGES) {
+					results.push({
+						copied: 0,
+						error: ASC_NOT_ANSWERING,
+						targetLanguage: target,
+					});
+					continue;
+				}
 				try {
 					const result = await PublishingService.copyScreenshots(
 						params.appId,
@@ -594,8 +624,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 						body.copyLocalizations,
 					);
 					results.push({ ...result, targetLanguage: target });
+					outages = 0;
 				} catch (err) {
 					firstError ??= err;
+					outages =
+						isAscOutage(err) || errorData(err).unavailable ? outages + 1 : 0;
 					results.push({
 						copied: 0,
 						error: extractAscError(err),
@@ -692,11 +725,13 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.delete(
 		"/:appId/publishing/screenshot-sets/:screenshotSetId",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.deleteAllScreenshots(
-				params.appId,
-				params.screenshotSetId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.deleteAllScreenshots(
+					params.appId,
+					params.screenshotSetId,
+				),
 			);
 		},
 		{

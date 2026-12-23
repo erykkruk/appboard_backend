@@ -20,6 +20,7 @@ import * as providerResolver from "@/modules/stores/provider-resolver";
 import { vaultSession } from "@/modules/vault/vault.session";
 import { extractAscError, isAscOutage } from "@/providers/app-store/asc-errors";
 import * as ascClient from "@/providers/app-store/client";
+import { REF_DATA } from "@/test/fake-app-store-connect";
 import {
 	authRequest,
 	cleanupStores,
@@ -127,6 +128,11 @@ function fakeAsc(): AscState {
 				state.versionLocales.push(options.attributes.locale);
 			}
 			return resource(options.type, "created-1", {});
+		},
+		// Only the reference data of the iPhone Duo screenshots is read this way.
+		fetchJson: async () => {
+			if (state.down) throw state.down;
+			return [resource("appAssetLibraryRefData", "1", { ...REF_DATA })];
 		},
 		read: async (path: string) => {
 			const loc = path.match(

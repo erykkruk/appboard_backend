@@ -129,14 +129,15 @@ The accepted dimensions per display type are defined by the API (`REQUIRED_SIZES
 
 | Display type        | Device              | Accepted sizes (W×H, either orientation) |
 | ------------------- | ------------------- | ---------------------------------------- |
-| `APP_IPHONE_35`     | iPhone 3.5"         | 640×1136, 640×1096                        |
-| `APP_IPHONE_40`     | iPhone 4.0"         | 640×1136                                  |
+| `APP_IPHONE_35`     | iPhone 3.5"         | 640×960, 640×920 (landscape 960×640, 960×600) |
+| `APP_IPHONE_40`     | iPhone 4.0"         | 640×1136, 640×1096 (landscape 1136×640, 1136×600) |
 | `APP_IPHONE_47`     | iPhone 4.7"         | 750×1334                                  |
 | `APP_IPHONE_55`     | iPhone 5.5"         | 1242×2208                                 |
-| `APP_IPHONE_58`     | iPhone 5.8"         | 1125×2436                                 |
-| `APP_IPHONE_61`     | iPhone 6.1"         | 828×1792, 1284×2778                       |
+| `APP_IPHONE_58`     | iPhone 5.8"         | 1125×2436, 1170×2532, 1080×2340           |
+| `APP_IPHONE_61`     | iPhone 6.1"         | 1206×2622, 1179×2556                      |
 | `APP_IPHONE_65`     | iPhone 6.5"         | 1242×2688, 1284×2778                      |
-| `APP_IPHONE_67`     | iPhone 6.7"         | 1290×2796                                 |
+| `APP_IPHONE_67`     | iPhone 6.7"         | 1290×2796, 1320×2868, 1260×2736           |
+| `APP_IPHONE_DUO`    | iPhone Duo          | 1398×2034 (outer), 2007×2853 (inner)      |
 | `APP_IPAD_PRO_129`  | iPad Pro 12.9"      | 2064×2752, 2048×2732                      |
 
 **Google (Google Play)**

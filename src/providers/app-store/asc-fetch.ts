@@ -60,9 +60,15 @@ async function asAscError(response: Response): Promise<Response> {
 	);
 }
 
+/** The client library hands the options of a request through to `ascFetch`. */
+export interface AscRequestOptions extends RequestInit {
+	/** Fewer attempts, for a read that the caller can do without. */
+	maxAttempts?: number;
+}
+
 export type AscFetch = (
 	url: string,
-	options?: RequestInit,
+	options?: AscRequestOptions,
 ) => Promise<Response>;
 
 /**
@@ -86,6 +92,7 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 		const isAscRequest = url.startsWith(ASC_URL_BASE);
 		const method = (options?.method ?? "GET").toUpperCase();
 		const isReplayable = REPLAYABLE_METHODS.has(method);
+		const maxAttempts = options?.maxAttempts ?? MAX_ATTEMPTS;
 		let refreshedToken = false;
 		let mayBeApplied = false;
 
@@ -109,7 +116,7 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 			} catch (err) {
 				// A POST that never got a response may still have been applied by
 				// Apple, so only replay it when the verb is safe to repeat.
-				if (!isReplayable || attempt >= MAX_ATTEMPTS) throw err;
+				if (!isReplayable || attempt >= maxAttempts) throw err;
 				mayBeApplied = true;
 				const delay = computeBackoffMs(attempt);
 				log.warn({ attempt, delay, err, url }, "Network error, retrying");
@@ -128,7 +135,7 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 
 			if (
 				!shouldRetry(response.status, isReplayable) ||
-				attempt >= MAX_ATTEMPTS
+				attempt >= maxAttempts
 			) {
 				// The attempt that was not answered had removed it already.
 				if (method === "DELETE" && response.status === 404 && mayBeApplied)

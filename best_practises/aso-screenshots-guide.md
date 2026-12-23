@@ -177,6 +177,8 @@ Frustration → Discovery → Understanding → Delight → Trust → Action
 | iPhone 6.9" | 1320 × 2868 | Yes (base) |
 | iPhone 6.7" | 1290 × 2796 | Auto-scale |
 | iPhone 6.5" | 1242 × 2688 | Auto-scale |
+| iPhone Duo, outer display | 1398 × 2034 or 2034 × 1398 | Yes from April 2027 (specification: apps on the iOS 27.1 SDK or later; news post: every submission) |
+| iPhone Duo, inner display | 2007 × 2853 or 2853 × 2007 | As above, one shared set of 10 with the outer display |
 | iPad 13" | 2064 × 2752 | Yes (base) |
 
 - Max 10 screenshots per localization
