@@ -1,5 +1,5 @@
 {
-  "id": "9334d557-8e3b-4fbc-85f3-ac11a1d9986c",
+  "id": "212dddcd-a9f8-4385-a315-2ac78588ee2f",
   "prevId": "11914036-b25d-4737-b185-108485d9c778",
   "version": "7",
   "dialect": "postgresql",
@@ -280,13 +280,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "access": {
-          "name": "access",
-          "type": "varchar(20)",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'full'"
         },
         "key_hash": {
           "name": "key_hash",
@@ -3607,6 +3600,13 @@
         },
         "is_dirty": {
           "name": "is_dirty",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "is_leftover": {
+          "name": "is_leftover",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,

@@ -139,6 +139,16 @@ function readAssetDelivery(
 	return { state: "pending" };
 }
 
+/** Apple lists its reasons as `{ code, description }`, and sometimes none. */
+export function rejection(label: string, errors: unknown): string {
+	const reasons = (Array.isArray(errors) ? errors : [])
+		.map((reason: { code?: string; description?: string } | null) =>
+			(reason?.description || reason?.code || "").trim(),
+		)
+		.filter(Boolean);
+	return `${label} was rejected by Apple: ${reasons.join(" ") || "Apple gave no reason"}`;
+}
+
 /**
  * Waits for Apple to finish processing the delivered bytes.
  *
@@ -173,9 +183,7 @@ export async function waitForDelivery(
 			if (outcome.state === "complete") return;
 
 			if (outcome.state === "rejected") {
-				throw new Error(
-					`${label} was rejected by Apple: ${JSON.stringify(outcome.errors ?? [])}`,
-				);
+				throw new Error(rejection(label, outcome.errors));
 			}
 
 			readFailures = 0;

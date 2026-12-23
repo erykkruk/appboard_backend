@@ -8,7 +8,7 @@ import {
 	isAscOutage,
 	MAX_ASC_OUTAGES,
 } from "@/providers/app-store/asc-errors";
-import { buildError, errorData } from "@/utils/errors";
+import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
@@ -39,7 +39,13 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 	versionId: string,
 	copyFrom: string | undefined,
 	targetLocale: string,
-): Promise<T & { screenshotsCopied?: number; screenshotsCopyError?: boolean }> {
+): Promise<
+	T & {
+		screenshotsCopied?: number;
+		screenshotsCopyError?: boolean;
+		screenshotsCopyReason?: string;
+	}
+> {
 	if (!copyFrom) return result;
 	try {
 		const copyResult = await PublishingService.copyScreenshots(
@@ -51,10 +57,20 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 		return {
 			...result,
 			screenshotsCopied: copyResult.copied,
-			...(copyResult.error ? { screenshotsCopyError: true } : {}),
+			...(copyResult.error
+				? {
+						screenshotsCopyError: true,
+						screenshotsCopyReason: copyResult.error,
+					}
+				: {}),
 		};
-	} catch {
-		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
+	} catch (err) {
+		return {
+			...result,
+			screenshotsCopied: 0,
+			screenshotsCopyError: true,
+			screenshotsCopyReason: errorMessage(err),
+		};
 	}
 }
 
@@ -179,6 +195,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 			await verifyAppOwnership(params.appId, workspaceId!);
 			return keepConnection({ request, server }, () =>
 				PublishingService.publishAll(params.appId, {
+					skipLeftovers: body?.skipLeftovers,
 					submitForReview: body?.submitForReview,
 				}),
 			);
@@ -186,6 +203,12 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		{
 			body: t.Optional(
 				t.Object({
+					skipLeftovers: t.Optional(
+						t.Boolean({
+							description:
+								"Leave out the App Store listing drafts that were saved before AppBoard 0.30.5; the answer names their languages in `leftovers`",
+						}),
+					),
 					submitForReview: t.Optional(t.Boolean()),
 				}),
 			),
@@ -891,7 +914,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		{
 			detail: {
 				description:
-					"Push ALL pending texts (listing drafts and every editable version) to App Store Connect; answers 502 with the reasons when any language was refused",
+					"Push the pending texts (listing drafts and every editable version) to App Store Connect; listing drafts saved before AppBoard 0.30.5 are left out. Answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: appIdParams,

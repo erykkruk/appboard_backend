@@ -1,5 +1,5 @@
 import type { ApiClient, ApiResource } from "node-app-store-connect-api";
-import { buildError } from "@/utils/errors";
+import { buildError, errorData } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 import { isAscNotFound, isAscUnconfirmed } from "./asc-errors";
 import type { AscRequestOptions } from "./asc-fetch";
@@ -8,6 +8,7 @@ import {
 	discardAll,
 	discardReservation,
 	failAfterRollback,
+	rejection,
 	type UploadPollOptions,
 	uploadReservedParts,
 	waitForDelivery,
@@ -60,6 +61,9 @@ const GROUP_CACHE_TTL_MS = 60 * 60 * 1_000;
  * minute, and everything else on the page would wait for them.
  */
 export const OPTIONAL_READ = { maxAttempts: 2 } as const;
+
+const NOT_OFFERED =
+	"App Store Connect does not offer iPhone Duo screenshots for this account";
 
 const IMAGE_RESOURCE = "appAssetLibraryImages";
 const LIBRARY_RESOURCE = "appAssetLibraries";
@@ -191,11 +195,14 @@ async function fetchDuoGroup(
 		(refData?.attributes ?? {}) as AssetLibraryRefData,
 	);
 	if (!group) {
-		buildError("storeApiError", {
-			info: "App Store Connect does not offer iPhone Duo screenshots for this account",
-		});
+		buildError("storeApiError", { info: NOT_OFFERED });
 	}
 	return group;
+}
+
+/** The account has no place for iPhone Duo screenshots: nothing went wrong. */
+export function isDuoNotOffered(err: unknown): boolean {
+	return errorData(err).info === NOT_OFFERED;
 }
 
 /** Duo screenshots of one version localization, in store order. */
@@ -323,6 +330,7 @@ export async function addDuoScreenshots(
 		}
 
 		await settlePlacements(client, group, localizationId, added, {
+			files,
 			insertAt:
 				insertAt !== undefined && insertAt < existing.length
 					? insertAt
@@ -345,7 +353,10 @@ async function settlePlacements(
 	group: PlacementGroup,
 	localizationId: string,
 	added: AddedAssets,
-	{ insertAt }: { insertAt: number | undefined },
+	{
+		files,
+		insertAt,
+	}: { files: DuoScreenshotFile[]; insertAt: number | undefined },
 ): Promise<void> {
 	const own = added.placementIds.map(toScreenshotId);
 	let listed: DuoScreenshot[];
@@ -367,7 +378,7 @@ async function settlePlacements(
 	);
 	if (failed) {
 		throw new Error(
-			`iPhone Duo screenshot was rejected by Apple: ${JSON.stringify(failed.stateDetails ?? [])}`,
+			rejection(toLabel(files[own.indexOf(failed.id)]), failed.stateDetails),
 		);
 	}
 	if (insertAt === undefined) return;

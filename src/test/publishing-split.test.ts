@@ -116,14 +116,31 @@ describe("Screenshot split-preview", () => {
 		);
 	});
 
-	test("Rejects non-panorama image (nearly square)", async () => {
-		const squareBuffer = await createTestImage(1400, 1000);
-		const file = createFileFromBuffer(squareBuffer, "square.png");
+	test("Rejects an image narrower than two screenshots", async () => {
+		const narrowBuffer = await createTestImage(850, 1000);
+		const file = createFileFromBuffer(narrowBuffer, "narrow.png");
 
 		await expectBadRequest(
 			PublishingService.splitPreview("APP_IPHONE_65", file, 3),
 			/panorama/i,
 		);
+	});
+
+	test.each([
+		["APP_IPAD_PRO_129", 2048, 2732],
+		["APP_IPHONE_65", 1242, 2688],
+		["APP_IPHONE_DUO", 1398, 2034],
+		["APP_IPHONE_DUO", 2853, 2007],
+	])("Splits two %s screenshots of %dx%d into those two", async (displayType, width, height) => {
+		const file = createFileFromBuffer(await createTestImage(width * 2, height));
+
+		const result = await PublishingService.splitPreview(displayType, file, 2);
+
+		expect(result.suggestedParts).toBe(2);
+		expect(result.availableSizes).toContainEqual({ height, width });
+		expect(
+			result.suggestedSize.width / result.suggestedSize.height,
+		).toBeCloseTo(width / height, 2);
 	});
 
 	test("Accepts image exactly at panorama threshold", async () => {

@@ -12,7 +12,7 @@ import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
 import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 import { sameText, stillHolds, untouchedFields } from "./draft-sync";
-import { saveSentTextToVersions, toListingText } from "./version-text";
+import { overrideVersionDrafts, saveSentTextToVersions } from "./version-text";
 
 const log = createLogger("listings-service");
 
@@ -328,26 +328,32 @@ export class ListingsService {
 	}
 
 	/**
-	 * A version draft reached the store: the listing has the same text now.
-	 * `draftBefore` is the listing draft at the start of the publish: what was
-	 * edited since then is newer than the text that was sent.
+	 * The store text of the version being prepared, as it was just sent or read:
+	 * the listing has the same. `draftBefore` is the listing draft at the start of
+	 * a publish: what was edited since then is newer than the text that was sent.
 	 */
-	static async saveSentVersionText(
+	static async saveStoreText(
 		appId: string,
 		language: string,
-		sent: Parameters<typeof toListingText>[0],
+		text: Partial<Record<(typeof LISTING_FIELDS)[number], string>>,
 		draftBefore?: ListingRow | null,
 	) {
-		const text = toListingText(sent);
 		if (Object.keys(text).length === 0) return;
 		const { remote } = await ListingsService.getByLanguage(appId, language);
-		if (!remote) return;
+		const live = { ...text, syncedAt: new Date() };
 		const [after] = await db
-			.update(listings)
-			.set(text)
-			.where(eq(listings.id, remote.id))
+			.insert(listings)
+			.values({ ...live, appId, language, source: "remote" })
+			.onConflictDoUpdate({
+				set: live,
+				target: [listings.appId, listings.language, listings.source],
+			})
 			.returning();
-		await ListingsService.moveUntouchedDraftFields(remote, after, draftBefore);
+		await ListingsService.moveUntouchedDraftFields(
+			remote ?? undefined,
+			after,
+			draftBefore,
+		);
 	}
 
 	/**
@@ -443,6 +449,18 @@ export class ListingsService {
 			)
 			.limit(1);
 
+		const before = existing[0]?.isDirty ? existing[0] : remote[0];
+		await overrideVersionDrafts(
+			appId,
+			language,
+			Object.fromEntries(
+				LISTING_FIELDS.filter(
+					(f) => data[f] !== undefined && !sameText(data[f], before?.[f]),
+				).map((f) => [f, data[f]]),
+			),
+			{ before, store: remote[0] },
+		);
+
 		if (existing.length > 0) {
 			// A draft without unsent edits is as old as the publish that sent it,
 			// so the edit starts from the text the store has now. The public page
@@ -452,6 +470,13 @@ export class ListingsService {
 				restart &&
 				(await ListingsService.getAppWithStore(appId)).store.connectionMode ===
 					"api";
+			// Once an old draft holds the store text again, what follows is new.
+			const isLeftover =
+				existing[0].isDirty &&
+				existing[0].isLeftover &&
+				LISTING_FIELDS.some(
+					(f) => !sameText(data[f] ?? existing[0][f], remote[0]?.[f]),
+				);
 			await db
 				.update(listings)
 				.set({
@@ -460,6 +485,7 @@ export class ListingsService {
 						: {}),
 					...data,
 					isDirty: true,
+					isLeftover,
 				})
 				.where(eq(listings.id, existing[0].id));
 			const [saved] = await db
@@ -656,18 +682,33 @@ export class ListingsService {
 		return { published };
 	}
 
+	/** Languages whose draft waits since before 0.30.5 and still changes a text. */
+	static async getLeftoverLanguages(appId: string): Promise<string[]> {
+		const drafts = await ListingsService.collectDirtyDrafts(appId);
+		return drafts
+			.filter(
+				({ changedFields, draft }) =>
+					draft.isLeftover && Object.keys(changedFields).length > 0,
+			)
+			.map(({ draft }) => draft.language);
+	}
+
 	/** Publish every dirty draft and say which languages the store refused. */
 	static async publishDrafts(
 		appId: string,
+		options: { skipLeftovers?: boolean } = {},
 	): Promise<{ failures: PublishFailure[]; published: number }> {
 		const app = await ListingsService.getAppWithStore(appId);
 		const provider = resolveProviderForApp(app);
 
-		const batchUpdates = await ListingsService.collectDirtyDrafts(appId);
+		const batchUpdates = (
+			await ListingsService.collectDirtyDrafts(appId)
+		).filter(({ draft }) => !options.skipLeftovers || !draft.isLeftover);
 		if (batchUpdates.length === 0) {
 			return { failures: [], published: 0 };
 		}
 		const failures: PublishFailure[] = [];
+		const partlySaved: string[] = [];
 
 		// GP: use single edit+commit for all languages
 		const hasChanges = batchUpdates.some(
@@ -730,6 +771,7 @@ export class ListingsService {
 									: errorMessage(err),
 							language: draft.language,
 						});
+						if (savedFields.length > 0) partlySaved.push(draft.language);
 						await ListingsService.recordSavedFields(appId, batch, savedFields);
 					}
 				}
@@ -739,11 +781,13 @@ export class ListingsService {
 
 		const refused = new Set(failures.map((f) => f.language));
 		const accepted = batchUpdates.filter((u) => !refused.has(u.draft.language));
-		if (accepted.length === 0) return { failures, published: 0 };
+		if (accepted.length === 0 && partlySaved.length === 0)
+			return { failures, published: 0 };
 
 		const { published } = await ListingsService.commitPublished(
 			appId,
 			accepted,
+			{ partlySaved },
 		);
 		return { failures, published };
 	}
@@ -837,14 +881,18 @@ export class ListingsService {
 	private static async commitPublished(
 		appId: string,
 		batchUpdates: DraftBatch[],
-		options: { manual?: boolean } = {},
+		options: { manual?: boolean; partlySaved?: string[] } = {},
 	) {
 		// One event for the whole publish. Field-level detail already lands in
 		// listing_history; this is the marker that says "a release happened", so
-		// a draft that was edited back to the store text does not get one.
-		const languages = batchUpdates
-			.filter((b) => Object.keys(b.changedFields).length > 0)
-			.map((b) => b.draft.language);
+		// a draft that was edited back to the store text does not get one, and a
+		// language the store took in part does.
+		const languages = [
+			...batchUpdates
+				.filter((b) => Object.keys(b.changedFields).length > 0)
+				.map((b) => b.draft.language),
+			...(options.partlySaved ?? []),
+		];
 		if (languages.length > 0) {
 			await AppEventsService.record(
 				appId,
