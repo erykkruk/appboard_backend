@@ -23,16 +23,18 @@ const ROW_ID = "b0000000-0000-0000-0000-000000000002";
 type Answer = { body: unknown; status?: number };
 
 /** An MCP client talking to our server, with the API replaced by `answer`. */
-async function connect(answer: (path: string) => Answer) {
+async function connect(answer: (path: string, body?: unknown) => Answer) {
 	const server = buildMcpServer({
 		client: createClient(
 			{ apiKey: "ab_test", apiUrl: "http://api.example.com" },
 			{
 				fetcher: Object.assign(
 					async (input: RequestInfo | URL, init?: RequestInit) => {
-						const { method, url } = new Request(input, init);
+						const request = new Request(input, init);
+						const sent = await request.text();
 						const { body, status } = answer(
-							`${method} ${new URL(url).pathname}`,
+							`${request.method} ${new URL(request.url).pathname}`,
+							sent.startsWith("{") ? JSON.parse(sent) : undefined,
 						);
 						return Response.json(body, { status });
 					},
@@ -52,7 +54,7 @@ async function connect(answer: (path: string) => Answer) {
 async function callTool(
 	name: string,
 	args: Record<string, unknown>,
-	answer: (path: string) => Answer,
+	answer: (path: string, body?: unknown) => Answer,
 ) {
 	const client = await connect(answer);
 	const result = (await client.callTool({
@@ -510,7 +512,7 @@ describe("MCP server", () => {
 	});
 
 	it("gives back what a rollback replaces and names what comes with it", async () => {
-		const rollback = async (draft: object) => {
+		const rollback = async (draft: object, connectionMode = "public") => {
 			const { first } = await callTool(
 				"history_rollback",
 				{ appId: APP_ID, historyId: ROW_ID },
@@ -531,11 +533,11 @@ describe("MCP server", () => {
 							},
 						};
 					}
-					if (path.startsWith("GET")) {
+					if (path.endsWith("/history")) {
 						const entry = { field: "title", id: ROW_ID, language: "pl" };
 						return { body: { history: [{ ...entry, oldValue: "Before" }] } };
 					}
-					return { body: {} };
+					return { body: { app: { store: { connectionMode } } } };
 				},
 			);
 			return JSON.parse(first) as Record<string, unknown>;
@@ -543,13 +545,35 @@ describe("MCP server", () => {
 		expect(
 			(await rollback({ isDirty: true, title: "Waiting" })).replacedDraft,
 		).toEqual({ title: "Waiting" });
-		const clean = await rollback({
-			fullDesc: "Old",
-			isDirty: false,
-			title: "Live",
-		});
+		const sent = { fullDesc: "Old", isDirty: false, title: "Live" };
+		const clean = await rollback(sent);
 		expect(clean.replacedDraft).toBeUndefined();
 		expect(clean.alsoPending).toEqual(["fullDesc"]);
+		// A connected store starts the draft from the store text.
+		expect((await rollback(sent, "api")).alsoPending).toBeUndefined();
+	});
+
+	it("passes on why a rollback was refused", async () => {
+		const entry = { field: "title", id: ROW_ID, language: "pl" };
+		const { first, isError } = await callTool(
+			"history_rollback",
+			{ appId: APP_ID, historyId: ROW_ID },
+			(path) =>
+				path.startsWith("POST")
+					? {
+							body: { code: "BAD_REQUEST", data: { info: "Not recorded" } },
+							status: 400,
+						}
+					: {
+							body: {
+								app: {},
+								history: [{ ...entry, oldValue: null }],
+								listings: [],
+							},
+						},
+		);
+		expect(isError).toBe(true);
+		expect(first).toContain("Not recorded");
 	});
 
 	it("says what a translation replaced, started from and brings along", async () => {
@@ -569,7 +593,8 @@ describe("MCP server", () => {
 					};
 				}
 				if (!path.endsWith("/listings")) {
-					return { body: { app: { platform: "ios" } } };
+					const store = { connectionMode: "public" };
+					return { body: { app: { platform: "ios", store } } };
 				}
 				const target = (language: string, texts: object, isDirty: boolean) => ({
 					...texts,
@@ -615,7 +640,7 @@ describe("MCP server", () => {
 	});
 
 	it("shows an earlier draft once the store text has changed", async () => {
-		const list = async (input: object) => {
+		const list = async (input: object, connectionMode = "public") => {
 			const row = (language: string, source: string, title: string) => ({
 				isDirty: false,
 				language,
@@ -627,6 +652,7 @@ describe("MCP server", () => {
 				{ appId: APP_ID, ...input },
 				() => ({
 					body: {
+						app: { store: { connectionMode } },
 						listings: [
 							row("en-US", "remote", "Now"),
 							row("en-US", "draft", "Before"),
@@ -650,6 +676,50 @@ describe("MCP server", () => {
 		]);
 		// The language counts with details too.
 		expect(await list({ details: true, language: "pl" })).toHaveLength(2);
+		// It never goes out again when the next draft starts from the store text.
+		expect(await list({}, "api")).toHaveLength(2);
+	});
+
+	it("names old drafts and fields with two waiting texts", async () => {
+		const change = (
+			language: string,
+			field: string,
+			source: string,
+			isLeftover?: boolean,
+		) => ({
+			diffs: [{ field, newValue: `${source} text`, oldValue: "Store", source }],
+			fields: [field],
+			...(isLeftover && { isLeftover }),
+			language,
+		});
+		const read = async (changes: object[], input: object = {}) => {
+			const { first } = await callTool(
+				"changes_get",
+				{ appId: APP_ID, ...input },
+				() => ({
+					body: {
+						assets: { count: 0 },
+						listings: { changes },
+						version: null,
+					},
+				}),
+			);
+			return JSON.parse(first) as Record<string, unknown>;
+		};
+		const twice = [
+			change("en-US", "fullDesc", "listing", true),
+			change("en-US", "description", "version"),
+			change("pl", "title", "listing"),
+			change("pl", "whatsNew", "version"),
+		];
+		expect(await read(twice)).toMatchObject({
+			count: 4,
+			editedTwice: [{ field: "fullDesc", language: "en-US" }],
+			leftovers: ["en-US"],
+		});
+		const pl = await read(twice, { language: "pl" });
+		expect(pl.editedTwice).toBeUndefined();
+		expect(pl.leftovers).toBeUndefined();
 	});
 
 	it("says whether a language without any text left is gone", async () => {
@@ -746,6 +816,47 @@ describe("MCP server", () => {
 		expect(await publish("app_store", true, "")).toContain(
 			"was submitted for review",
 		);
+	});
+
+	it("leaves old drafts to the user and says why a version was not submitted", async () => {
+		const publish = async (body: object) => {
+			let sent: unknown;
+			const { first } = await callTool(
+				"publishing_publish",
+				{ appId: APP_ID, submitForReview: true },
+				(path, request) => {
+					if (path.startsWith("GET")) {
+						return { body: { app: { store: { type: "app_store" } } } };
+					}
+					sent = request;
+					return {
+						body: {
+							report: [],
+							submittedForReview: false,
+							versionLocalizations: {},
+							...body,
+						},
+					};
+				},
+			);
+			return { answer: JSON.parse(first) as Record<string, unknown>, sent };
+		};
+		const { answer, sent } = await publish({
+			leftovers: ["de-DE"],
+			submitError: "Older texts are still waiting (de-DE).",
+		});
+		expect(sent).toEqual({ skipLeftovers: true, submitForReview: true });
+		expect(answer.leftovers).toEqual(["de-DE"]);
+		expect(answer.status).toStartWith(
+			"The version was not submitted for review: Older texts are still waiting",
+		);
+		const refused = await publish({
+			report: [{ kind: "listing", ref: "en-US", status: "published" }],
+			submitError: "The build is missing.",
+		});
+		expect(refused.answer).not.toHaveProperty("leftovers");
+		expect(refused.answer.status).toContain("The build is missing.");
+		expect(refused.answer.status).toContain("Not live yet");
 	});
 
 	it("says after a failed publish that a part may have gone through", async () => {

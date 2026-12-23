@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { STORE_TYPES } from "@/config/const";
+import { toVersionField } from "@/modules/listings/version-fields";
 import { isWinnableScore } from "@/modules/research/listing-audit";
 import type { ResearchRunReport } from "@/modules/research/research.types";
 import type { KeywordScore } from "@/modules/research/scoring-types";
@@ -374,15 +375,19 @@ function replacedDraft(
 
 /**
  * Fields of a published draft that differ from the store by now: a sync brings
- * only the store text up to date. Saving one field makes the whole draft
- * pending, and a translation starts from it.
+ * only the store text up to date. For an app without a store connection saving
+ * one field makes the whole draft pending, and a translation starts from it. A
+ * connected store starts both from the store text.
  */
 function olderFields(
+	{ store }: Pick<AppRow, "store">,
 	draft: ListingTexts | undefined,
 	live: ListingTexts | undefined,
 	saved: string[] = [],
 ) {
-	if (!draft || !live || draft.isDirty) return [];
+	if (!draft || !live || draft.isDirty || store.connectionMode === "api") {
+		return [];
+	}
 	return PUBLISHED_FIELDS.filter(
 		(field) =>
 			!saved.includes(field) &&
@@ -396,15 +401,19 @@ const ALSO_PENDING_NOTE =
 
 /** Older texts that go out with a draft although nobody asked for them. */
 function olderTexts(
+	app: Pick<AppRow, "store">,
 	draft: ListingTexts | undefined,
 	live: ListingTexts | undefined,
 	saved: string[],
 ) {
-	const alsoPending = olderFields(draft, live, saved);
+	const alsoPending = olderFields(app, draft, live, saved);
 	return alsoPending.length > 0
 		? { alsoPending, alsoPendingNote: ALSO_PENDING_NOTE }
 		: {};
 }
+
+const LEFTOVERS_NOTE =
+	"Drafts from before AppBoard 0.30.5, which never sent them. The store may have a newer text, so publishing_publish leaves them out. On the page behind the link the user sees both texts and publishes or drops them.";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -822,10 +831,11 @@ export const tools: RegisteredTool[] = [
 			"read: missing means unknown there.",
 		effect: "read",
 		handler: async (client, input) => {
-			const { listings } = await client.api
-				.apps({ appId: input.appId })
-				.listings.get()
-				.then(unwrap);
+			const api = client.api.apps({ appId: input.appId });
+			const [{ app }, { listings }] = await Promise.all([
+				api.get().then(unwrap),
+				api.listings.get().then(unwrap),
+			]);
 			if (input.details) {
 				return {
 					listings: listings.filter(
@@ -839,6 +849,7 @@ export const tools: RegisteredTool[] = [
 			const older = (row: (typeof listings)[number]) =>
 				row.source === "draft"
 					? olderFields(
+							app,
 							row,
 							listings.find(
 								(l) => l.language === row.language && l.source === "remote",
@@ -983,7 +994,7 @@ export const tools: RegisteredTool[] = [
 					? "Saved as a draft: empty texts. Not published. This does not remove the language from the store: the user does that in App Store Connect or the Play Console. To take the empty texts back, save the store texts again."
 					: "Saved as a draft. Not published.",
 				...replacedDraft(draft, live, saved),
-				...olderTexts(draft, live, names),
+				...olderTexts(app, draft, live, names),
 				...(names.some((name) => TRANSLATION_SETTINGS.includes(name)) && {
 					settingsNote:
 						"doNotTranslateFields and translationInstructions are settings and apply to the next translation at once.",
@@ -1135,6 +1146,7 @@ export const tools: RegisteredTool[] = [
 			const alsoPending = drafts.flatMap(({ language, ...next }) => {
 				const draft = old(language, "draft");
 				const fields = olderFields(
+					app,
 					draft,
 					old(language, "remote"),
 					PUBLISHED_FIELDS.filter((field) => next[field] !== draft?.[field]),
@@ -1142,6 +1154,7 @@ export const tools: RegisteredTool[] = [
 				return fields.length > 0 ? [{ fields, language }] : [];
 			});
 			const olderSource = olderFields(
+				app,
 				old(input.language, "draft"),
 				old(input.language, "remote"),
 			).filter((field) => LISTING_TEXTS.some((text) => text === field));
@@ -1223,19 +1236,38 @@ export const tools: RegisteredTool[] = [
 						};
 					}),
 				);
-			const languagesFrom = (source: string) =>
-				changes.filter((c) => c.source === source).map((c) => c.language);
-			const inVersion = languagesFrom("version");
-			const editedTwice = [...new Set(languagesFrom("listing"))].filter((l) =>
-				inVersion.includes(l),
-			);
+			// One edit sits in both editors only with the same text, and that is
+			// listed once. Two texts for a field come from drafts of an old version.
+			const editedTwice = changes
+				.filter(
+					(change) =>
+						change.source === "listing" &&
+						changes.some(
+							(other) =>
+								other.source === "version" &&
+								other.language === change.language &&
+								toVersionField(other.field) === toVersionField(change.field),
+						),
+				)
+				.map(({ field, language }) => ({ field, language }));
+			const leftovers = listings.changes
+				.filter(
+					(change) =>
+						change.isLeftover &&
+						(!input.language || change.language === input.language),
+				)
+				.map((change) => change.language);
 			return {
 				changes,
 				count: changes.length,
 				...(editedTwice.length > 0 && {
 					editedTwice,
 					editedTwiceNote:
-						"In these languages a person also edited the App Store version. A publish sends both. Where both change the same field, the listing text is the later edit and wins. Point this out to the user before they publish.",
+						"Two texts wait for these fields. The store gets the one with source version. Point this out to the user before they publish.",
+				}),
+				...(leftovers.length > 0 && {
+					leftovers,
+					leftoversNote: LEFTOVERS_NOTE,
 				}),
 				images: assets,
 				status:
@@ -1729,7 +1761,8 @@ export const tools: RegisteredTool[] = [
 		description:
 			"Use only when the user asked to publish. It is public: every pending " +
 			"change of the app goes to the store, changes made by other people " +
-			"included. Read changes_get first. On the App Store the texts go into " +
+			"included, except the drafts changes_get lists as leftovers. Read " +
+			"changes_get first. On the App Store the texts go into " +
 			"the version in preparation, and customers see them when that version " +
 			"is released; submitForReview also hands it to Apple's review. " +
 			"`failed` lists what the store refused. " +
@@ -1741,33 +1774,46 @@ export const tools: RegisteredTool[] = [
 		handler: async (client, input) => {
 			const api = client.api.apps({ appId: input.appId });
 			const { app } = await api.get().then(unwrap);
-			const { report, submittedForReview, ...counts } =
-				await api.publishing.publish
-					.post({
-						...(input.submitForReview !== undefined
-							? { submitForReview: input.submitForReview }
-							: {}),
-					})
-					.then(unwrap);
+			const {
+				leftovers = [],
+				report,
+				submitError,
+				submittedForReview,
+				...counts
+			} = await api.publishing.publish
+				.post({
+					skipLeftovers: true,
+					...(input.submitForReview !== undefined
+						? { submitForReview: input.submitForReview }
+						: {}),
+				})
+				.then(unwrap);
 			const failed = report.filter((item) => item.status === "failed");
 			const published = report.filter((item) => item.status === "published");
+			const status =
+				failed.length > 0
+					? published.length > 0
+						? "The store refused a part of the changes. Those are still pending."
+						: "The store refused the changes. They are still pending."
+					: published.length === 0
+						? submittedForReview
+							? "No text was waiting. The version was submitted for review. Not live before Apple approves it."
+							: "There was nothing to publish."
+						: app.store.type !== "app_store"
+							? "Sent to the store."
+							: submittedForReview
+								? "Sent to App Store Connect and submitted for review. Not live before Apple approves the version."
+								: "Sent to App Store Connect. Not live yet: customers see it when this version is released.";
 			return {
 				failed,
+				...(leftovers.length > 0 && {
+					leftovers,
+					leftoversNote: LEFTOVERS_NOTE,
+				}),
 				published: published.map(({ kind, ref }) => ({ kind, ref })),
-				status:
-					failed.length > 0
-						? published.length > 0
-							? "The store refused a part of the changes. Those are still pending."
-							: "The store refused the changes. They are still pending."
-						: published.length === 0
-							? submittedForReview
-								? "No text was waiting. The version was submitted for review. Not live before Apple approves it."
-								: "There was nothing to publish."
-							: app.store.type !== "app_store"
-								? "Sent to the store."
-								: submittedForReview
-									? "Sent to App Store Connect and submitted for review. Not live before Apple approves the version."
-									: "Sent to App Store Connect. Not live yet: customers see it when this version is released.",
+				status: submitError
+					? `The version was not submitted for review: ${submitError} ${status}`
+					: status,
 				submittedForReview,
 				...compact({ errors: counts.versionLocalizations.errors }),
 			};
@@ -1883,7 +1929,8 @@ export const tools: RegisteredTool[] = [
 		effect: "write",
 		handler: async (client, input) => {
 			const api = client.api.apps({ appId: input.appId });
-			const [{ history }, { listings }] = await Promise.all([
+			const [{ app }, { history }, { listings }] = await Promise.all([
+				api.get().then(unwrap),
 				api.history.get({ query: {} }).then(unwrap),
 				api.listings.get().then(unwrap),
 			]);
@@ -1891,13 +1938,6 @@ export const tools: RegisteredTool[] = [
 			if (!entry) {
 				throw new Error(
 					"This app has no such history entry. Use history_list to find it.",
-				);
-			}
-			// A publish leaves a field without a draft text alone, so there is
-			// nothing to bring back when the field was empty before.
-			if (entry.oldValue === null) {
-				throw new Error(
-					`Nothing saved: ${entry.field} was empty before this change. To clear it, save an empty text with listings_update_draft.`,
 				);
 			}
 			await api
@@ -1908,15 +1948,16 @@ export const tools: RegisteredTool[] = [
 				listings.find(
 					(l) => l.language === entry.language && l.source === source,
 				);
+			const text = entry.oldValue ?? "";
 			return {
-				draft: cut(entry.oldValue, TEXT_PREVIEW),
+				draft: cut(text, TEXT_PREVIEW),
 				field: entry.field,
 				language: entry.language,
-				status: "Saved as a draft. Not published.",
-				...replacedDraft(row("draft"), row("remote"), {
-					[entry.field]: entry.oldValue,
-				}),
-				...olderTexts(row("draft"), row("remote"), [entry.field]),
+				status: text
+					? "Saved as a draft. Not published."
+					: "Saved as a draft: an empty text, as before that change. Not published.",
+				...replacedDraft(row("draft"), row("remote"), { [entry.field]: text }),
+				...olderTexts(app, row("draft"), row("remote"), [entry.field]),
 			};
 		},
 		inputSchema: {

@@ -32,6 +32,17 @@ function refuse(
 async function readMessage(
 	request: Request,
 ): Promise<{ message: unknown } | { refusal: Response }> {
+	const tooLarge = () => ({
+		// The rest of the body is not read, so the connection cannot be used again.
+		refusal: refuse(413, "PAYLOAD_TOO_LARGE", "The request is too large.", {
+			connection: "close",
+		}),
+	});
+	// The panel's proxy passes on 10 MB at most, so a larger body never ends here
+	// and counting alone would wait for the rest.
+	if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) {
+		return tooLarge();
+	}
 	const chunks: Uint8Array[] = [];
 	const reader = request.body?.getReader();
 	let message: unknown;
@@ -46,13 +57,7 @@ async function readMessage(
 			size += part.value.byteLength;
 			if (size > MAX_BODY_BYTES) {
 				await reader?.cancel();
-				return {
-					refusal: refuse(
-						413,
-						"PAYLOAD_TOO_LARGE",
-						"The request is too large.",
-					),
-				};
+				return tooLarge();
 			}
 			chunks.push(part.value);
 		}

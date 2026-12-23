@@ -1309,7 +1309,12 @@ export class ListingsService {
 
 		const draft = result.find((l) => l.source === "draft");
 		const remote = result.find((l) => l.source === "remote");
-		const sourceListing = draft ?? remote;
+		const { store } = await ListingsService.getAppWithStore(appId);
+		// A sent draft of a connected store may be older than the store text.
+		const sourceListing =
+			remote && !draft?.isDirty && store.connectionMode === "api"
+				? remote
+				: (draft ?? remote);
 
 		if (!sourceListing) {
 			buildError("notFound", {

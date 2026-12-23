@@ -97,6 +97,42 @@ describe("Listings — Do Not Translate + translation instructions", () => {
 		expect(getRes.draft.translationInstructions).toBe(INSTRUCTIONS);
 	});
 
+	it("translates the store text, not an older draft that was already sent", async () => {
+		const spy = spyOn(AIService, "translateLocalization").mockResolvedValue({
+			model: "mock-model",
+			translations: {},
+		});
+		const sentBefore = {
+			appId,
+			fullDesc: "Sent last year",
+			isDirty: false,
+			language: SOURCE_LANGUAGE,
+			source: "draft" as const,
+		};
+		const [draft] = await db.insert(listings).values(sentBefore).returning();
+		const translate = async () => {
+			await app.handle(
+				authRequest(
+					`http://localhost/api/apps/${appId}/listings/translate-from/${SOURCE_LANGUAGE}`,
+					{ method: "POST" },
+				),
+			);
+			return (spy.mock.lastCall?.[4] as Record<string, string>).description;
+		};
+
+		try {
+			expect(await translate()).toBe(SOURCE_DESC);
+			await db
+				.update(listings)
+				.set({ isDirty: true })
+				.where(eq(listings.id, draft.id));
+			expect(await translate()).toBe("Sent last year");
+		} finally {
+			spy.mockRestore();
+			await db.delete(listings).where(eq(listings.id, draft.id));
+		}
+	});
+
 	it("translate-from keeps DNT field verbatim, excludes it from the AI request, and forwards instructions", async () => {
 		const spy = spyOn(AIService, "translateLocalization").mockResolvedValue({
 			model: "mock-model",

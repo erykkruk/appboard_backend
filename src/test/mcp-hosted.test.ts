@@ -14,12 +14,13 @@ import {
 import { seedTestApp, seedTestStore } from "@/test/test-helpers";
 import { db } from "@/utils/db";
 import { apiKeys, listings } from "@/utils/db/schema";
+import { panelUrl } from "@/utils/panel-url";
 
 /**
  * The hosted MCP server the way an agent uses it: a real MCP client over HTTP
  * against the assembled app.
  */
-const PANEL = "https://app.appboard.dev";
+const PANEL = panelUrl();
 const LIST_TOOLS = JSON.stringify({
 	id: 1,
 	jsonrpc: "2.0",
@@ -195,7 +196,7 @@ describe("POST /mcp", () => {
 		expect(JSON.parse(again.first).replacedDraft).toBeUndefined();
 	});
 
-	it("warns when an old draft comes back with the saved field", async () => {
+	it("starts from the store text again once a draft was sent", async () => {
 		await db
 			.update(listings)
 			.set({ isDirty: false })
@@ -205,7 +206,11 @@ describe("POST /mcp", () => {
 			language: "en-US",
 			shortDesc: "Lists for everyone",
 		});
-		expect(JSON.parse(first).alsoPending).toEqual(["title"]);
+		expect(JSON.parse(first).alsoPending).toBeUndefined();
+		const changes = await callTool(drafts, "changes_get", { appId });
+		expect(JSON.parse(changes.first).changes).toMatchObject([
+			{ field: "shortDesc", new: "Lists for everyone" },
+		]);
 	});
 
 	it("hands publishing over to a person when the key prepares drafts", async () => {
@@ -300,6 +305,24 @@ describe("POST /mcp", () => {
 			method: "POST",
 		});
 		expect(chunked.status).toBe(413);
+	});
+
+	it("refuses a request that is announced as too large without waiting for it", async () => {
+		const { app } = await import("@/index");
+		// The proxy in front cuts the body, so the rest never arrives.
+		const res = await app.handle(
+			new Request(url, {
+				body: new ReadableStream({
+					start: (c) => c.enqueue(new Uint8Array(8)),
+				}),
+				headers: {
+					authorization: `Bearer ${drafts}`,
+					"content-length": String(11 * 1024 * 1024),
+				},
+				method: "POST",
+			}),
+		);
+		expect(res.status).toBe(413);
 	});
 
 	it("does not count a client that goes away while sending as a server error", async () => {
