@@ -16,6 +16,7 @@ import {
 	changeTexts,
 	OTHERS_SAVED,
 	PUBLISH_RUNNING,
+	publishAlone,
 	type Transaction,
 	watchPublishes,
 	whilePublishing,
@@ -64,10 +65,21 @@ type TranslationResults = Record<
 	{ fields: string[]; model: string; replacedVersionDraft?: ListingText }
 >;
 
+type FieldTranslationResults = Record<
+	string,
+	{ model: string; replacedVersionDraft?: ListingText; value: string }
+>;
+
 /** Puts texts back that were just replaced. */
 export type UndoData = {
 	/** The fields among them that were older texts before. */
 	leftoverFields: string[];
+};
+
+/** Texts of a language that is gone from the store, from its version editor. */
+type MovedTexts = UndoData & {
+	/** They would have been sent last, so they replace what waits in the listing. */
+	isMoved: true;
 };
 
 type SavedDraft = {
@@ -499,7 +511,7 @@ export class ListingsService {
 			store: { connectionMode: string };
 		},
 		edit: UpdateDraftData,
-		undo?: UndoData,
+		undo?: MovedTexts | UndoData,
 	): Promise<SavedDraft> {
 		const data = { ...edit };
 		const { draft, remote } = await ListingsService.readTexts(
@@ -508,14 +520,26 @@ export class ListingsService {
 			language,
 		);
 		const before = draft?.isDirty ? draft : remote;
-		const changedSince = LISTING_FIELDS.filter(
+		const others = LISTING_FIELDS.filter(
 			(f) =>
 				undo &&
 				data[f] !== undefined &&
 				!sameText(before?.[f], remote?.[f]) &&
 				!sameText(before?.[f], data[f]),
 		);
+		const isMoved = undo !== undefined && "isMoved" in undo;
+		const changedSince = isMoved ? [] : others;
 		for (const field of changedSince) delete data[field];
+		if (isMoved && others.length > 0) {
+			log.warn(
+				{
+					appId,
+					language,
+					replaced: Object.fromEntries(others.map((f) => [f, before?.[f]])),
+				},
+				"Replaced other unsent texts of a language the store no longer has",
+			);
+		}
 		const edited = LISTING_FIELDS.filter(
 			(f) => data[f] !== undefined && !sameText(data[f], before?.[f]),
 		);
@@ -707,7 +731,9 @@ export class ListingsService {
 
 	/** Publish every dirty draft; an answer without an error means all of them. */
 	static async publish(appId: string) {
-		const { failures, published } = await ListingsService.publishDrafts(appId);
+		const { failures, published } = await publishAlone(appId, () =>
+			ListingsService.publishDrafts(appId),
+		);
 		if (failures.length > 0) {
 			buildError("storeApiError", {
 				info: failures.map((f) => `${f.language}: ${f.error}`).join("; "),
@@ -855,22 +881,25 @@ export class ListingsService {
 	}
 
 	private static async recordHistory(
-		appId: string,
-		draft: ListingRow,
-		remote: ListingRow | undefined,
+		tx: Transaction,
+		{ draft, remote }: DraftBatch,
 		fields: readonly ListingField[],
 	) {
+		const { appId, language } = draft;
+		// Somebody may have thrown out the draft of a new language while it was on
+		// its way: the store has the text all the same.
+		const now = await ListingsService.readTexts(tx, appId, language);
 		for (const field of fields) {
 			// Null stays null: the text is not known, e.g. the keywords of an app
 			// imported by link. A text the store does not have is read as "".
 			const oldVal = remote?.[field] ?? null;
 			const newVal = draft[field] ?? null;
 			if (!sameText(oldVal, newVal)) {
-				await db.insert(listingHistory).values({
+				await tx.insert(listingHistory).values({
 					appId,
 					field,
-					language: draft.language,
-					listingId: draft.id,
+					language,
+					listingId: now.draft?.id === draft.id ? draft.id : null,
 					newValue: newVal,
 					oldValue: oldVal,
 					publishedAt: new Date(),
@@ -887,12 +916,13 @@ export class ListingsService {
 	 */
 	private static async recordSavedFields(
 		appId: string,
-		{ draft, remote }: DraftBatch,
+		batch: DraftBatch,
 		fields: ListingField[],
 	) {
+		const { draft } = batch;
 		const { language } = draft;
-		await ListingsService.recordHistory(appId, draft, remote, fields);
 		await changeTexts(appId, async (tx) => {
+			await ListingsService.recordHistory(tx, batch, fields);
 			if (fields.length > 0) {
 				const saved = Object.fromEntries(fields.map((f) => [f, draft[f]]));
 				const live = { ...saved, syncedAt: new Date() };
@@ -960,7 +990,7 @@ export class ListingsService {
 			{ appId, count: batchUpdates.length, manual: options.manual === true },
 			"Listings published",
 		);
-		return { published: batchUpdates.length };
+		return { published: batchUpdates.filter(hasChanges).length };
 	}
 
 	static generateTemplate(format: "csv" | "json"): string {
@@ -1018,7 +1048,12 @@ export class ListingsService {
 	static async importListings(
 		appId: string,
 		file: File,
-	): Promise<{ imported: number; errors: string[] }> {
+	): Promise<{
+		errors: string[];
+		imported: number;
+		/** Texts of the version editor that a row has replaced, by language. */
+		replacedVersionDrafts?: Record<string, ListingText>;
+	}> {
 		const content = await file.text();
 		const isJson =
 			file.type === "application/json" || file.name?.endsWith(".json");
@@ -1028,6 +1063,7 @@ export class ListingsService {
 			: parseCsv(content);
 
 		let imported = 0;
+		const replacedVersionDrafts: Record<string, ListingText> = {};
 		for (const row of rows) {
 			const data: Record<string, string | undefined> = {};
 			for (const field of LISTING_FIELDS) {
@@ -1037,7 +1073,13 @@ export class ListingsService {
 			}
 
 			// A file may carry only some columns: the rest stays as in the store.
-			await ListingsService.updateDraft(appId, row.language, data);
+			const { replacedVersionDraft } = await ListingsService.updateDraft(
+				appId,
+				row.language,
+				data,
+			);
+			if (replacedVersionDraft)
+				replacedVersionDrafts[row.language] = replacedVersionDraft;
 
 			imported++;
 		}
@@ -1046,7 +1088,13 @@ export class ListingsService {
 			{ appId, errorCount: errors.length, imported },
 			"Listings imported",
 		);
-		return { errors, imported };
+		return {
+			errors,
+			imported,
+			...(Object.keys(replacedVersionDrafts).length > 0
+				? { replacedVersionDrafts }
+				: {}),
+		};
 	}
 
 	static async getCategories(appId: string) {
@@ -1228,7 +1276,7 @@ export class ListingsService {
 		field: string,
 	): Promise<{
 		translated: number;
-		results: Record<string, { model: string; value: string }>;
+		results: FieldTranslationResults;
 	}> {
 		const app = await ListingsService.getAppWithStore(appId);
 
@@ -1262,7 +1310,7 @@ export class ListingsService {
 			return { results: {}, translated: 0 };
 		}
 
-		const results: Record<string, { model: string; value: string }> = {};
+		const results: FieldTranslationResults = {};
 
 		for (const targetLang of targetLanguages) {
 			const { model, translations } = await AIService.translateLocalization(
@@ -1278,10 +1326,16 @@ export class ListingsService {
 			const translatedValue = translations[aiField];
 			if (translatedValue) {
 				const saveField = AI_TO_DB_FIELD[aiField] ?? aiField;
-				await ListingsService.updateDraft(appId, targetLang, {
-					[saveField]: translatedValue,
-				});
-				results[targetLang] = { model, value: translatedValue };
+				const { replacedVersionDraft } = await ListingsService.updateDraft(
+					appId,
+					targetLang,
+					{ [saveField]: translatedValue },
+				);
+				results[targetLang] = {
+					model,
+					value: translatedValue,
+					...(replacedVersionDraft ? { replacedVersionDraft } : {}),
+				};
 			}
 		}
 
@@ -1345,11 +1399,20 @@ export class ListingsService {
 		const draft = result.find((l) => l.source === "draft");
 		const remote = result.find((l) => l.source === "remote");
 		const { store } = await ListingsService.getAppWithStore(appId);
-		// A sent draft of a connected store may be older than the store text.
-		const sourceListing =
-			remote && !draft?.isDirty && store.connectionMode === "api"
-				? remote
-				: (draft ?? remote);
+		let sourceListing = draft ?? remote;
+		if (draft && remote) {
+			// A sent draft of a connected store may be older than the store text, and
+			// a push holds the older texts back: there the text of the store counts.
+			sourceListing =
+				draft.isDirty || store.connectionMode !== "api"
+					? {
+							...draft,
+							...Object.fromEntries(
+								draft.leftoverFields.map((f) => [f, remote[f as ListingField]]),
+							),
+						}
+					: remote;
+		}
 
 		if (!sourceListing) {
 			buildError("notFound", {

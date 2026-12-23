@@ -17,6 +17,7 @@ import {
 	changeTexts,
 	OTHERS_SAVED,
 	PUBLISH_RUNNING,
+	publishAlone,
 	watchPublishes,
 	whilePublishing,
 } from "@/modules/listings/text-changes";
@@ -545,6 +546,15 @@ export interface PublishReportItem {
 	kind: "asset" | "listing" | "localization";
 	ref: string;
 	status: "failed" | "published";
+}
+
+interface PublishOptions {
+	/**
+	 * Leaves out the listing texts from before 0.30.5, for every place where
+	 * nobody has just read both texts.
+	 */
+	skipLeftovers?: boolean;
+	submitForReview?: boolean;
 }
 
 export interface PublishAllResult {
@@ -1098,7 +1108,7 @@ export class PublishingService {
 								tx,
 								{ appId, language: draft.language, store: app.store },
 								text,
-								{ leftoverFields: Object.keys(text) },
+								{ isMoved: true, leftoverFields: Object.keys(text) },
 							);
 						}
 					}
@@ -1860,6 +1870,7 @@ export class PublishingService {
 				.onConflictDoUpdate({
 					set: {
 						description: draftValues.description,
+						externalId: localizationId,
 						isDirty: true,
 						keywords: draftValues.keywords,
 						marketingUrl: draftValues.marketingUrl,
@@ -1980,9 +1991,11 @@ export class PublishingService {
 		if (!dbVersion)
 			buildError("notFound", { info: "Version not found in local cache" });
 
-		return PublishingService.publishPendingVersion(
-			app,
-			await PublishingService.pendingVersion(dbVersion),
+		return publishAlone(appId, async () =>
+			PublishingService.publishPendingVersion(
+				app,
+				await PublishingService.pendingVersion(dbVersion),
+			),
 		);
 	}
 
@@ -2063,7 +2076,10 @@ export class PublishingService {
 				);
 				continue;
 			}
-			if (!draft.externalId) {
+			const remote = remotes.find((r) => r.language === draft.language);
+			// A language that was removed and added again has a new id.
+			const externalId = remote?.externalId ?? draft.externalId;
+			if (!externalId) {
 				errors.push(
 					`${draft.language}: this language is not in App Store Connect yet`,
 				);
@@ -2073,7 +2089,6 @@ export class PublishingService {
 				errors.push(`${draft.language}: ${ASC_NOT_ANSWERING}`);
 				continue;
 			}
-			const remote = remotes.find((r) => r.language === draft.language);
 			let titleRefusal: string | null = null;
 			let titleOutage = false;
 			// A write is not repeated after a server error, so one alone does not
@@ -2093,10 +2108,7 @@ export class PublishingService {
 
 				if (Object.keys(versionLocAttrs).length > 0) {
 					await client?.update(
-						{
-							id: draft.externalId,
-							type: "appStoreVersionLocalizations",
-						},
+						{ id: externalId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionLocAttrs },
 					);
 				}
@@ -2113,7 +2125,7 @@ export class PublishingService {
 					try {
 						writing = false;
 						const { data: versionLoc } = await client.read(
-							`appStoreVersionLocalizations/${draft.externalId}`,
+							`appStoreVersionLocalizations/${externalId}`,
 						);
 						const locale =
 							((versionLoc as unknown as ApiResource)?.attributes
@@ -2316,6 +2328,10 @@ export class PublishingService {
 	 * Returns the aggregate published count + any errors.
 	 */
 	static async publishAllDirtyLocalizations(appId: string) {
+		return publishAlone(appId, () => PublishingService.sendTexts(appId));
+	}
+
+	private static async sendTexts(appId: string) {
 		const app = await PublishingService.getAppWithStore(appId);
 		if (app.store.type !== "app_store") return { errors: [], published: 0 };
 		// A connection that cannot be used at all (a locked vault, no key) is
@@ -2477,6 +2493,20 @@ export class PublishingService {
 		if (sourceLoc.promotionalText?.trim())
 			fields.promotionalText = sourceLoc.promotionalText;
 		if (sourceLoc.whatsNew?.trim()) fields.whatsNew = sourceLoc.whatsNew;
+		// What already waits for this language was prepared by somebody.
+		const { draft, remote } = await ListingsService.getByLanguage(
+			appId,
+			locale,
+		);
+		const prepared = draft?.isDirty
+			? changedText(
+					VERSION_LOC_FIELDS,
+					toVersionText(draft),
+					toVersionText(remote ?? {}),
+				)
+			: {};
+		for (const field of VERSION_LOC_FIELDS)
+			if (prepared[field]) delete fields[field];
 
 		if (Object.keys(fields).length === 0) {
 			log.info({ appId, sourceLocale }, "No text fields to translate");
@@ -2597,6 +2627,31 @@ export class PublishingService {
 				info: `Failed to delete localization: ${detail}`,
 			});
 		}
+
+		// Its texts go with it, as the user was told. Left here, the next read of
+		// the store would bring them back as texts that no publish can send.
+		await changeTexts(appId, async (tx) => {
+			const [language] = await tx
+				.select()
+				.from(versionLocalizations)
+				.where(
+					and(
+						eq(versionLocalizations.appId, appId),
+						eq(versionLocalizations.externalId, localizationId),
+						eq(versionLocalizations.source, "remote"),
+					),
+				)
+				.limit(1);
+			if (!language) return;
+			await tx
+				.delete(versionLocalizations)
+				.where(
+					and(
+						eq(versionLocalizations.versionId, language.versionId),
+						eq(versionLocalizations.language, language.language),
+					),
+				);
+		});
 
 		log.info({ appId, localizationId }, "Deleted version localization");
 
@@ -3678,14 +3733,16 @@ export class PublishingService {
 				remote: versionText(sourceLanguage, "remote"),
 			},
 		);
+		// An empty text is nothing to copy: it would empty the one of the target.
 		const copied = {
-			fullDesc: source.fullDesc,
-			keywords: source.keywords,
+			fullDesc: source.fullDesc || undefined,
+			keywords: source.keywords || undefined,
 			promoText: source.promoText || undefined,
-			shortDesc: source.shortDesc,
-			title: source.title,
+			shortDesc: source.shortDesc || undefined,
+			title: source.title || undefined,
 			whatsNew: source.whatsNew || undefined,
 		};
+		if (!Object.values(copied).some(Boolean)) return;
 
 		// Listings text metadata (both stores keep listing text here).
 		try {
@@ -4334,13 +4391,16 @@ export class PublishingService {
 		return { deleted };
 	}
 
-	/**
-	 * `skipLeftovers` leaves out the listing texts from before 0.30.5, for every
-	 * place where nobody has just read both texts.
-	 */
 	static async publishAll(
 		appId: string,
-		options?: { skipLeftovers?: boolean; submitForReview?: boolean },
+		options?: PublishOptions,
+	): Promise<PublishAllResult> {
+		return publishAlone(appId, () => PublishingService.sendAll(appId, options));
+	}
+
+	private static async sendAll(
+		appId: string,
+		options?: PublishOptions,
 	): Promise<PublishAllResult> {
 		const app = await PublishingService.getAppWithStore(appId);
 
