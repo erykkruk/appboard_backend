@@ -24,6 +24,15 @@ export const updateListingBody = t.Object({
 	supportUrl: t.Optional(t.String({ maxLength: 1024 })),
 	title: t.Optional(t.String({ maxLength: 255 })),
 	translationInstructions: t.Optional(t.String()),
+	undo: t.Optional(
+		t.Object(
+			{ leftoverFields: t.Array(t.String()) },
+			{
+				description:
+					"The body puts texts back that were just replaced: a text of its own in the version editor stays, and `leftoverFields` names the texts that were from before AppBoard 0.30.5",
+			},
+		),
+	),
 	videoUrl: t.Optional(t.String({ maxLength: 1024 })),
 	whatsNew: t.Optional(t.String()),
 });

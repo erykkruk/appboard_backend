@@ -262,13 +262,13 @@ export const listings = pgTable(
 		doNotTranslateFields: jsonb().$type<string[]>(),
 		fullDesc: text(),
 		isDirty: boolean().notNull().default(false),
-		// A draft that waited when 0.30.5 was installed. Until then "Push to App
-		// Store" left such texts behind without a word, so nobody expects it to
-		// send them, and the store may have a newer text by now. It still leaves
-		// them out; the Publish page shows both texts and sends them.
-		isLeftover: boolean().notNull().default(false),
 		keywords: varchar({ length: 255 }),
 		language: varchar({ length: 20 }).notNull(),
+		// Fields whose text waited when 0.30.5 was installed. Until then "Push to
+		// App Store" left such texts behind without a word, so nobody expects it to
+		// send them, and the store may have a newer text by now. It still leaves
+		// them out; the Publish page shows both texts and sends them.
+		leftoverFields: jsonb().$type<string[]>().notNull().default([]),
 		marketingUrl: varchar({ length: 1024 }),
 		privacyUrl: varchar({ length: 1024 }),
 		promoText: varchar({ length: 255 }),

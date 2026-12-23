@@ -45,10 +45,15 @@ export class HistoryService {
 			});
 		}
 
-		await ListingsService.updateDraft(appId, entry.language, {
-			[entry.field]: entry.oldValue ?? "",
-		});
+		const { replacedVersionDraft } = await ListingsService.updateDraft(
+			appId,
+			entry.language,
+			{ [entry.field]: entry.oldValue ?? "" },
+		);
 
-		return { success: true };
+		return {
+			success: true,
+			...(replacedVersionDraft ? { replacedVersionDraft } : {}),
+		};
 	}
 }

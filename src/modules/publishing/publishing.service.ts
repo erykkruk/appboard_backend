@@ -4,15 +4,30 @@ import sharp from "sharp";
 import type { StoreType } from "@/config/const";
 import { AgeRatingService } from "@/modules/age-rating/age-rating.service";
 import { AssetsService } from "@/modules/assets/assets.service";
-import { sameText, stillHolds } from "@/modules/listings/draft-sync";
-import { ListingsService } from "@/modules/listings/listings.service";
+import {
+	changedText,
+	sameText,
+	stillHolds,
+} from "@/modules/listings/draft-sync";
+import {
+	hasChanges,
+	ListingsService,
+} from "@/modules/listings/listings.service";
+import {
+	changeTexts,
+	PUBLISH_RUNNING,
+	watchPublishes,
+	whilePublishing,
+} from "@/modules/listings/text-changes";
 import {
 	moveUntouchedVersionDraft,
 	overrideListingDraft,
+	settleVersionDraft,
 	textToPublish,
 	toListingText,
 	toVersionText,
 	VERSION_LOC_FIELDS,
+	type VersionText,
 } from "@/modules/listings/version-text";
 import { PrivacyDeclarationService } from "@/modules/privacy-declaration/privacy-declaration.service";
 import { resolveProviderForApp } from "@/modules/stores/provider-resolver";
@@ -491,7 +506,7 @@ export interface PublishAllResult {
 	report: PublishReportItem[];
 	/** False when it was not asked for, and when a change or the submission was refused. */
 	submittedForReview: boolean;
-	/** Languages left out on request (`skipLeftovers`): their drafts still wait. */
+	/** Languages with a text left out on request (`skipLeftovers`): it still waits. */
 	leftovers?: string[];
 	/** Why the submission failed. The changes in `report` are in the store all the same. */
 	submitError?: string;
@@ -521,6 +536,18 @@ async function storeCall<T>(work: () => Promise<T>): Promise<T> {
 	}
 }
 
+/**
+ * What waits in a version when a publish starts. An edit saved while it runs
+ * was not approved with the rest, so it stays for the next one.
+ */
+interface PendingVersion {
+	drafts: { changes: VersionText; draft: VersionLocalization }[];
+	listingDrafts: (typeof listings.$inferSelect)[];
+	version: typeof appVersions.$inferSelect;
+}
+
+type VersionLocalization = typeof versionLocalizations.$inferSelect;
+
 export class PublishingService {
 	static async getOverview(appId: string) {
 		await PublishingService.refreshStoreTexts(appId);
@@ -546,19 +573,15 @@ export class PublishingService {
 		const remoteByLang = new Map(remoteListings.map((l) => [l.language, l]));
 
 		const listingChanges = dirtyDrafts
-			.map((draft) => {
-				const remote = remoteByLang.get(draft.language);
-				const changedFields: string[] = [];
-				for (const field of LISTING_FIELDS) {
-					// The same rule as the push: a field the draft does not set is not sent.
-					if (draft[field] != null && !sameText(draft[field], remote?.[field]))
-						changedFields.push(field);
-				}
-				return {
-					fields: changedFields,
-					language: draft.language,
-					...(draft.isLeftover ? { isLeftover: true } : {}),
-				};
+			.flatMap(({ language, leftoverFields, ...draft }) => {
+				const fields = Object.keys(
+					changedText(LISTING_FIELDS, draft, remoteByLang.get(language)),
+				);
+				const isLeftover = (field: string) => leftoverFields.includes(field);
+				return [
+					{ fields: fields.filter((f) => !isLeftover(f)), language },
+					{ fields: fields.filter(isLeftover), isLeftover: true, language },
+				];
 			})
 			.filter((c) => c.fields.length > 0);
 
@@ -748,6 +771,14 @@ export class PublishingService {
 			return { source: "cache" as const, synced: 0 };
 		}
 
+		const isOutdated = watchPublishes(appId);
+		const outdated = (synced: number) => ({
+			error: PUBLISH_RUNNING,
+			source: "cache" as const,
+			synced,
+		});
+		if (isOutdated()) return outdated(0);
+
 		try {
 			const { readAll } = await createAppStoreClient(credentials);
 			const { data } = await readAll(`apps/${app.externalId}/appStoreVersions`);
@@ -841,104 +872,134 @@ export class PublishingService {
 				const { data: versionLocs } = await readAll(
 					`appStoreVersions/${v.id}/appStoreVersionLocalizations`,
 				);
-				const remotesBefore = await db
-					.select()
-					.from(versionLocalizations)
-					.where(
-						and(
-							eq(versionLocalizations.versionId, dbVersion.id),
-							eq(versionLocalizations.source, "remote"),
-						),
-					);
-
-				const ascLocales: string[] = [];
-
-				for (const loc of (versionLocs ?? []) as ApiResource[]) {
-					const attrs = loc.attributes;
-					const locale = attrs.locale as string;
-					ascLocales.push(locale);
-					const infoLoc = infoLocByLang?.get(locale);
-					const versionText = {
-						description: (attrs.description as string) ?? "",
-						keywords: (attrs.keywords as string) ?? "",
-						marketingUrl: (attrs.marketingUrl as string) ?? "",
-						promotionalText: (attrs.promotionalText as string) ?? "",
-						supportUrl: (attrs.supportUrl as string) ?? "",
-						whatsNew: (attrs.whatsNew as string) ?? "",
-					};
-					const nameText = {
-						subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-						title: (infoLoc?.attributes?.name as string) ?? "",
-					};
-					const read = {
-						...versionText,
-						...nameText,
-						externalId: loc.id,
-						syncedAt: now,
-					};
-
-					const [remote] = await db
-						.insert(versionLocalizations)
-						.values({
-							...read,
-							appId,
-							language: locale,
-							source: "remote",
-							versionId: dbVersion.id,
-						})
-						.onConflictDoUpdate({
-							set: read,
-							target: [
-								versionLocalizations.versionId,
-								versionLocalizations.language,
-								versionLocalizations.source,
-							],
-						})
-						.returning();
-					await moveUntouchedVersionDraft(
-						remotesBefore.find((r) => r.language === locale),
-						remote,
-					);
-					// Or the listing, the Publish page and the diffs go on showing an
-					// older text as the one in the store.
-					if (v === listingVersion)
-						await ListingsService.saveStoreText(appId, locale, {
-							...toListingText({
-								...versionText,
-								...(infoLoc ? nameText : {}),
-							}),
-							...(infoLoc
-								? {
-										privacyUrl:
-											(infoLoc.attributes.privacyPolicyUrl as string) ?? "",
-									}
-								: {}),
-						});
-				}
-
-				// Remove localizations that no longer exist in ASC
-				if (ascLocales.length > 0) {
-					const deleted = await db
-						.delete(versionLocalizations)
+				const isSaved = await changeTexts(appId, async (tx) => {
+					if (isOutdated()) return false;
+					const remotesBefore = await tx
+						.select()
+						.from(versionLocalizations)
 						.where(
 							and(
 								eq(versionLocalizations.versionId, dbVersion.id),
-								notInArray(versionLocalizations.language, ascLocales),
+								eq(versionLocalizations.source, "remote"),
 							),
-						)
-						.returning({ language: versionLocalizations.language });
-
-					if (deleted.length > 0) {
-						log.info(
-							{
-								appId,
-								removed: deleted.map((d) => d.language),
-								versionId: v.id,
-							},
-							"Removed stale localizations not in ASC",
 						);
+
+					const ascLocales: string[] = [];
+
+					for (const loc of (versionLocs ?? []) as ApiResource[]) {
+						const attrs = loc.attributes;
+						const locale = attrs.locale as string;
+						ascLocales.push(locale);
+						const infoLoc = infoLocByLang?.get(locale);
+						const versionText = {
+							description: (attrs.description as string) ?? "",
+							keywords: (attrs.keywords as string) ?? "",
+							marketingUrl: (attrs.marketingUrl as string) ?? "",
+							promotionalText: (attrs.promotionalText as string) ?? "",
+							supportUrl: (attrs.supportUrl as string) ?? "",
+							whatsNew: (attrs.whatsNew as string) ?? "",
+						};
+						const nameText = {
+							subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
+							title: (infoLoc?.attributes?.name as string) ?? "",
+						};
+						const read = {
+							...versionText,
+							...nameText,
+							externalId: loc.id,
+							syncedAt: now,
+						};
+
+						const [remote] = await tx
+							.insert(versionLocalizations)
+							.values({
+								...read,
+								appId,
+								language: locale,
+								source: "remote",
+								versionId: dbVersion.id,
+							})
+							.onConflictDoUpdate({
+								set: read,
+								target: [
+									versionLocalizations.versionId,
+									versionLocalizations.language,
+									versionLocalizations.source,
+								],
+							})
+							.returning();
+						await moveUntouchedVersionDraft(
+							tx,
+							remotesBefore.find((r) => r.language === locale),
+							remote,
+						);
+						// Or the listing, the Publish page and the diffs go on showing an
+						// older text as the one in the store.
+						if (v === listingVersion)
+							await ListingsService.saveStoreText(tx, appId, locale, {
+								...toListingText({
+									...versionText,
+									...(infoLoc ? nameText : {}),
+								}),
+								...(infoLoc
+									? {
+											privacyUrl:
+												(infoLoc.attributes.privacyPolicyUrl as string) ?? "",
+										}
+									: {}),
+							});
 					}
-				}
+
+					// Remove localizations that no longer exist in ASC
+					if (ascLocales.length > 0) {
+						const deleted = await tx
+							.delete(versionLocalizations)
+							.where(
+								and(
+									eq(versionLocalizations.versionId, dbVersion.id),
+									notInArray(versionLocalizations.language, ascLocales),
+								),
+							)
+							.returning();
+
+						if (deleted.length > 0) {
+							log.info(
+								{
+									appId,
+									removed: deleted.map((d) => d.language),
+									versionId: v.id,
+								},
+								"Removed stale localizations not in ASC",
+							);
+						}
+						// What waited there has no place in the version any more. In the
+						// listing the user still sees it, and no push sends it by itself.
+						const unsent = deleted.filter(
+							(d) => isEditable && d.source === "draft" && d.isDirty,
+						);
+						for (const draft of unsent) {
+							const text = toListingText(
+								changedText(
+									VERSION_LOC_FIELDS,
+									draft,
+									deleted.find(
+										(d) =>
+											d.source === "remote" && d.language === draft.language,
+									),
+								),
+							);
+							if (Object.keys(text).length === 0) continue;
+							await ListingsService.saveDraft(
+								tx,
+								{ appId, language: draft.language, store: app.store },
+								text,
+								{ leftoverFields: Object.keys(text) },
+							);
+						}
+					}
+					return true;
+				});
+				if (!isSaved) return outdated(synced);
 
 				synced++;
 			}
@@ -1602,7 +1663,7 @@ export class PublishingService {
 			if (data.keywords !== undefined) updateData.keywords = data.keywords;
 			if (data.whatsNew !== undefined) updateData.whatsNew = data.whatsNew;
 
-			const result = await ListingsService.updateDraft(
+			const { listing: result } = await ListingsService.updateDraft(
 				appId,
 				listing.language,
 				updateData,
@@ -1636,92 +1697,93 @@ export class PublishingService {
 		if (!dbVersion)
 			buildError("notFound", { info: "Version not found in local cache" });
 
-		// Find the remote localization to get language
-		const [remoteLoc] = await db
-			.select()
-			.from(versionLocalizations)
-			.where(
-				and(
-					eq(versionLocalizations.versionId, dbVersion.id),
-					eq(versionLocalizations.source, "remote"),
-					eq(versionLocalizations.externalId, localizationId),
-				),
-			)
-			.limit(1);
+		await changeTexts(appId, async (tx) => {
+			// Find the remote localization to get language
+			const [remoteLoc] = await tx
+				.select()
+				.from(versionLocalizations)
+				.where(
+					and(
+						eq(versionLocalizations.versionId, dbVersion.id),
+						eq(versionLocalizations.source, "remote"),
+						eq(versionLocalizations.externalId, localizationId),
+					),
+				)
+				.limit(1);
 
-		if (!remoteLoc) buildError("notFound", { info: "Localization not found" });
+			if (!remoteLoc)
+				buildError("notFound", { info: "Localization not found" });
 
-		// The editor saves one field at a time, so edits that were saved before
-		// and are not in the store yet stay in the draft.
-		const [unsentDraft] = await db
-			.select()
-			.from(versionLocalizations)
-			.where(
-				and(
-					eq(versionLocalizations.versionId, dbVersion.id),
-					eq(versionLocalizations.language, remoteLoc.language),
-					eq(versionLocalizations.source, "draft"),
-					eq(versionLocalizations.isDirty, true),
-				),
-			)
-			.limit(1);
-		const base = unsentDraft ?? remoteLoc;
+			// The editor saves one field at a time, so edits that were saved before
+			// and are not in the store yet stay in the draft.
+			const [unsentDraft] = await tx
+				.select()
+				.from(versionLocalizations)
+				.where(
+					and(
+						eq(versionLocalizations.versionId, dbVersion.id),
+						eq(versionLocalizations.language, remoteLoc.language),
+						eq(versionLocalizations.source, "draft"),
+						eq(versionLocalizations.isDirty, true),
+					),
+				)
+				.limit(1);
+			const base = unsentDraft ?? remoteLoc;
 
-		// Build the draft data: start with the base values, overlay provided fields
-		const draftValues = {
-			appId,
-			description: data.description ?? base.description,
-			externalId: localizationId,
-			isDirty: true,
-			keywords: data.keywords ?? base.keywords,
-			language: remoteLoc.language,
-			marketingUrl: data.marketingUrl ?? base.marketingUrl,
-			promotionalText: data.promotionalText ?? base.promotionalText,
-			source: "draft" as const,
-			subtitle: data.subtitle ?? base.subtitle,
-			supportUrl: data.supportUrl ?? base.supportUrl,
-			title: data.title ?? base.title,
-			versionId: dbVersion.id,
-			whatsNew: data.whatsNew ?? base.whatsNew,
-		};
+			// Build the draft data: start with the base values, overlay provided fields
+			const draftValues = {
+				appId,
+				description: data.description ?? base.description,
+				externalId: localizationId,
+				isDirty: true,
+				keywords: data.keywords ?? base.keywords,
+				language: remoteLoc.language,
+				marketingUrl: data.marketingUrl ?? base.marketingUrl,
+				promotionalText: data.promotionalText ?? base.promotionalText,
+				source: "draft" as const,
+				subtitle: data.subtitle ?? base.subtitle,
+				supportUrl: data.supportUrl ?? base.supportUrl,
+				title: data.title ?? base.title,
+				versionId: dbVersion.id,
+				whatsNew: data.whatsNew ?? base.whatsNew,
+			};
 
-		// Upsert draft
-		await db
-			.insert(versionLocalizations)
-			.values(draftValues)
-			.onConflictDoUpdate({
-				set: {
-					description: draftValues.description,
-					isDirty: true,
-					keywords: draftValues.keywords,
-					marketingUrl: draftValues.marketingUrl,
-					promotionalText: draftValues.promotionalText,
-					subtitle: draftValues.subtitle,
-					supportUrl: draftValues.supportUrl,
-					title: draftValues.title,
-					whatsNew: draftValues.whatsNew,
-				},
-				target: [
-					versionLocalizations.versionId,
-					versionLocalizations.language,
-					versionLocalizations.source,
-				],
-			});
+			// Upsert draft
+			await tx
+				.insert(versionLocalizations)
+				.values(draftValues)
+				.onConflictDoUpdate({
+					set: {
+						description: draftValues.description,
+						isDirty: true,
+						keywords: draftValues.keywords,
+						marketingUrl: draftValues.marketingUrl,
+						promotionalText: draftValues.promotionalText,
+						subtitle: draftValues.subtitle,
+						supportUrl: draftValues.supportUrl,
+						title: draftValues.title,
+						whatsNew: draftValues.whatsNew,
+					},
+					target: [
+						versionLocalizations.versionId,
+						versionLocalizations.language,
+						versionLocalizations.source,
+					],
+				});
 
-		if (dbVersion.isEditable) {
-			const edited: Partial<
-				Record<(typeof VERSION_LOC_FIELDS)[number], string>
-			> = {};
-			for (const field of VERSION_LOC_FIELDS) {
-				const value = data[field];
-				if (value !== undefined && !sameText(value, base[field]))
-					edited[field] = value;
+			if (dbVersion.isEditable) {
+				const edited: VersionText = {};
+				for (const field of VERSION_LOC_FIELDS) {
+					const value = data[field];
+					if (value !== undefined && !sameText(value, base[field]))
+						edited[field] = value;
+				}
+				await overrideListingDraft(tx, appId, remoteLoc.language, edited, {
+					before: base,
+					store: remoteLoc,
+				});
 			}
-			await overrideListingDraft(appId, remoteLoc.language, edited, {
-				before: base,
-				store: remoteLoc,
-			});
-		}
+		});
 
 		log.info(
 			{ appId, fields: Object.keys(data), localizationId, savedLocally: true },
@@ -1729,6 +1791,59 @@ export class PublishingService {
 		);
 
 		return { savedLocally: true, updated: true };
+	}
+
+	/** Every version that can still be edited, with what waits in it now. */
+	private static async pendingVersions(
+		appId: string,
+	): Promise<PendingVersion[]> {
+		const versions = await db
+			.select()
+			.from(appVersions)
+			.where(
+				and(
+					eq(appVersions.appId, appId),
+					inArray(appVersions.state, EDITABLE_VERSION_STATES),
+				),
+			);
+		return Promise.all(versions.map(PublishingService.pendingVersion));
+	}
+
+	private static async pendingVersion(
+		version: PendingVersion["version"],
+	): Promise<PendingVersion> {
+		const rows = await db
+			.select()
+			.from(versionLocalizations)
+			.where(eq(versionLocalizations.versionId, version.id));
+		return {
+			drafts: rows
+				.filter((row) => row.source === "draft" && row.isDirty)
+				.map((draft) => ({
+					changes: changedText(
+						VERSION_LOC_FIELDS,
+						draft,
+						rows.find(
+							(row) =>
+								row.source === "remote" && row.language === draft.language,
+						),
+					),
+					draft,
+				})),
+			// The listing belongs to the version being prepared, not to one on sale.
+			listingDrafts: version.isEditable
+				? await db
+						.select()
+						.from(listings)
+						.where(
+							and(
+								eq(listings.appId, version.appId),
+								eq(listings.source, "draft"),
+							),
+						)
+				: [],
+			version,
+		};
 	}
 
 	static async publishVersionLocalizations(appId: string, versionId: string) {
@@ -1755,21 +1870,35 @@ export class PublishingService {
 		if (!dbVersion)
 			buildError("notFound", { info: "Version not found in local cache" });
 
-		// Get dirty drafts
-		const dirtyDrafts = await db
-			.select()
-			.from(versionLocalizations)
-			.where(
-				and(
-					eq(versionLocalizations.versionId, dbVersion.id),
-					eq(versionLocalizations.source, "draft"),
-					eq(versionLocalizations.isDirty, true),
-				),
-			);
+		return PublishingService.publishPendingVersion(
+			app,
+			await PublishingService.pendingVersion(dbVersion),
+		);
+	}
 
+	private static async publishPendingVersion(
+		app: Awaited<ReturnType<typeof PublishingService.getAppWithStore>>,
+		pending: PendingVersion,
+	) {
+		return whilePublishing(app.id, () =>
+			PublishingService.sendPendingVersion(app, pending),
+		);
+	}
+
+	private static async sendPendingVersion(
+		app: Awaited<ReturnType<typeof PublishingService.getAppWithStore>>,
+		{ drafts, listingDrafts, version: dbVersion }: PendingVersion,
+	) {
+		const appId = app.id;
+		const versionId = dbVersion.externalId;
 		const copyrightUnsent = dbVersion.copyrightDirty && !!dbVersion.copyright;
-		if (dirtyDrafts.length === 0 && !copyrightUnsent) {
+		if (drafts.length === 0 && !copyrightUnsent) {
 			return { published: 0 };
+		}
+		if (!app.store.credentials) {
+			buildError("badRequest", {
+				info: "Version localizations are only available for App Store apps",
+			});
 		}
 
 		let credentials: Record<string, string>;
@@ -1791,7 +1920,7 @@ export class PublishingService {
 				client = await createAppStoreClient(credentials);
 		} catch (err) {
 			log.warn({ appId, err }, "Could not connect to ASC for publish");
-			const refs = dirtyDrafts.map((draft) => draft.language);
+			const refs = drafts.map(({ draft }) => draft.language);
 			if (copyrightUnsent) refs.push(COPYRIGHT_REF);
 			return {
 				error: "store_unavailable",
@@ -1817,15 +1946,13 @@ export class PublishingService {
 				),
 			);
 
-		// The listing belongs to the version being prepared, not to one on sale.
-		const listingDrafts = dbVersion.isEditable
-			? await db
-					.select()
-					.from(listings)
-					.where(and(eq(listings.appId, appId), eq(listings.source, "draft")))
-			: [];
-
-		for (const draft of dirtyDrafts) {
+		for (const { changes, draft } of drafts) {
+			if (Object.keys(changes).length === 0) {
+				await changeTexts(appId, (tx) =>
+					settleVersionDraft(tx, dbVersion.id, draft.language),
+				);
+				continue;
+			}
 			if (!draft.externalId) {
 				errors.push(
 					`${draft.language}: this language is not in App Store Connect yet`,
@@ -1844,13 +1971,14 @@ export class PublishingService {
 			let writing = true;
 
 			try {
-				// Push version localization fields. A draft carries a copy of every
-				// field, so send only those it changes.
-				const versionLocAttrs: Record<string, string> = {};
+				// What the listing has just sent is in the store already.
+				const unsent = changedText(VERSION_LOC_FIELDS, changes, remote);
+
+				// Push version localization fields
+				const versionLocAttrs: VersionText = {};
 				for (const field of PublishingService.VERSION_TEXT_FIELDS) {
-					const value = draft[field];
-					if (value != null && !sameText(value, remote?.[field]))
-						versionLocAttrs[field] = value;
+					if (unsent[field] !== undefined)
+						versionLocAttrs[field] = unsent[field];
 				}
 
 				if (Object.keys(versionLocAttrs).length > 0) {
@@ -1866,13 +1994,8 @@ export class PublishingService {
 				// Push title/subtitle via appInfoLocalizations: they are shared with
 				// everything else that edits the app info.
 				const infoAttrs: Record<string, string> = {};
-				if (draft.title != null && !sameText(draft.title, remote?.title))
-					infoAttrs.name = draft.title;
-				if (
-					draft.subtitle != null &&
-					!sameText(draft.subtitle, remote?.subtitle)
-				)
-					infoAttrs.subtitle = draft.subtitle;
+				if (unsent.title !== undefined) infoAttrs.name = unsent.title;
+				if (unsent.subtitle !== undefined) infoAttrs.subtitle = unsent.subtitle;
 
 				if (client && Object.keys(infoAttrs).length > 0) {
 					titleRefusal =
@@ -1925,58 +2048,40 @@ export class PublishingService {
 
 				outages = titleOutage ? outages + 1 : 0;
 
-				// Update remote copy with the values the store accepted
-				await db
-					.update(versionLocalizations)
-					.set({
-						description: draft.description,
-						keywords: draft.keywords,
-						marketingUrl: draft.marketingUrl,
-						promotionalText: draft.promotionalText,
-						supportUrl: draft.supportUrl,
-						syncedAt: new Date(),
-						whatsNew: draft.whatsNew,
-						...(titleRefusal === null
-							? { subtitle: draft.subtitle, title: draft.title }
-							: {}),
-					})
-					.where(
-						and(
-							eq(versionLocalizations.versionId, dbVersion.id),
-							eq(versionLocalizations.language, draft.language),
-							eq(versionLocalizations.source, "remote"),
-						),
-					);
-
-				if (dbVersion.isEditable) {
-					await ListingsService.saveStoreText(
-						appId,
-						draft.language,
-						toListingText({
-							...versionLocAttrs,
-							...(titleRefusal === null
-								? { subtitle: infoAttrs.subtitle, title: infoAttrs.name }
-								: {}),
-						}),
-						listingDrafts.find((l) => l.language === draft.language),
-					);
-				}
+				// What the store accepted. The draft waits on for a refused name, and
+				// for an edit saved since this publish started.
+				const sent: VersionText = {
+					...versionLocAttrs,
+					...(titleRefusal === null
+						? { subtitle: unsent.subtitle, title: unsent.title }
+						: {}),
+				};
+				await changeTexts(appId, async (tx) => {
+					await tx
+						.update(versionLocalizations)
+						.set({ ...sent, syncedAt: new Date() })
+						.where(
+							and(
+								eq(versionLocalizations.versionId, dbVersion.id),
+								eq(versionLocalizations.language, draft.language),
+								eq(versionLocalizations.source, "remote"),
+							),
+						);
+					if (dbVersion.isEditable)
+						await ListingsService.saveStoreText(
+							tx,
+							appId,
+							draft.language,
+							toListingText(sent),
+							listingDrafts.find((l) => l.language === draft.language),
+						);
+					await settleVersionDraft(tx, dbVersion.id, draft.language);
+				});
 
 				if (titleRefusal !== null) {
 					errors.push(`${draft.language}: title/subtitle: ${titleRefusal}`);
 					continue;
 				}
-
-				// Mark draft as clean
-				await db
-					.update(versionLocalizations)
-					.set({ isDirty: false })
-					.where(
-						and(
-							eq(versionLocalizations.id, draft.id),
-							stillHolds(versionLocalizations, VERSION_LOC_FIELDS, draft),
-						),
-					);
 
 				published++;
 			} catch (err) {
@@ -2057,7 +2162,7 @@ export class PublishingService {
 				),
 			);
 
-		const byVersionLang = new Map<string, Record<string, unknown>>();
+		const byVersionLang = new Map<string, VersionLocalization>();
 		for (const row of rows) {
 			const vl = row.version_localizations;
 			byVersionLang.set(`${vl.versionId}:${vl.language}:${vl.source}`, vl);
@@ -2068,12 +2173,7 @@ export class PublishingService {
 			const vl = row.version_localizations;
 			if (vl.source !== "draft" || !vl.isDirty) continue;
 			const remote = byVersionLang.get(`${vl.versionId}:${vl.language}:remote`);
-			const fields: string[] = [];
-			for (const field of VERSION_LOC_FIELDS) {
-				const draftVal = vl[field];
-				if (draftVal !== null && !sameText(draftVal, remote?.[field]))
-					fields.push(field);
-			}
+			const fields = Object.keys(changedText(VERSION_LOC_FIELDS, vl, remote));
 			if (fields.length > 0) changes.push({ fields, language: vl.language });
 		}
 		return changes;
@@ -2081,7 +2181,7 @@ export class PublishingService {
 
 	/**
 	 * Push the text changes of the app to App Store Connect: the listing drafts
-	 * and the drafts of each version that can still be edited. Listing drafts from
+	 * and the drafts of each version that can still be edited. Listing texts from
 	 * before 0.30.5 stay: this route never sent them, so nobody expects it to.
 	 * Returns the aggregate published count + any errors.
 	 */
@@ -2094,32 +2194,25 @@ export class PublishingService {
 
 		let published = 0;
 		const errors: string[] = [];
+		const versions = await PublishingService.pendingVersions(appId);
 
 		// The listing drafts first, as in publishAll. An edit in one editor also
 		// replaces the waiting draft of the other, so both send the last edit.
 		try {
-			const result = await ListingsService.publishDrafts(appId, {
-				skipLeftovers: true,
-			});
+			const result = await ListingsService.publishDrafts(
+				appId,
+				await ListingsService.pendingDrafts(appId, { skipLeftovers: true }),
+			);
 			published += result.published;
 			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
 		} catch (err) {
 			errors.push(errorMessage(err));
 		}
-		const editableVersions = await db
-			.select({ externalId: appVersions.externalId })
-			.from(appVersions)
-			.where(
-				and(
-					eq(appVersions.appId, appId),
-					inArray(appVersions.state, EDITABLE_VERSION_STATES),
-				),
-			);
-		for (const { externalId } of editableVersions) {
+		for (const version of versions) {
 			try {
-				const result = await PublishingService.publishVersionLocalizations(
-					appId,
-					externalId,
+				const result = await PublishingService.publishPendingVersion(
+					app,
+					version,
 				);
 				published += result.published ?? 0;
 				if ("errors" in result && result.errors) errors.push(...result.errors);
@@ -4112,7 +4205,7 @@ export class PublishingService {
 	}
 
 	/**
-	 * `skipLeftovers` leaves out the listing drafts from before 0.30.5, for every
+	 * `skipLeftovers` leaves out the listing texts from before 0.30.5, for every
 	 * place where nobody has just read both texts.
 	 */
 	static async publishAll(
@@ -4125,31 +4218,27 @@ export class PublishingService {
 		// every publish unit is wrapped in its own try/catch and recorded here.
 		const report: PublishReportItem[] = [];
 
+		// Everything that waits now, before the first request: this is what the
+		// user approved.
+		const versions =
+			app.store.type === "app_store"
+				? await PublishingService.pendingVersions(appId)
+				: [];
+		const listingDrafts = await ListingsService.pendingDrafts(appId, options);
+
 		// --- Listings (per dirty draft language) ---
-		// Capture the languages we are about to publish so the report can record
-		// each one individually even though ListingsService.publish is batched.
-		const dirtyListingLangs = (
-			await db
-				.select({ language: listings.language })
-				.from(listings)
-				.where(
-					and(
-						eq(listings.appId, appId),
-						eq(listings.isDirty, true),
-						eq(listings.source, "draft"),
-						options?.skipLeftovers ? eq(listings.isLeftover, false) : undefined,
-					),
-				)
-		).map((row) => row.language);
+		const listingLangs = listingDrafts
+			.filter(hasChanges)
+			.map(({ draft }) => draft.language);
 
 		let listingResult: { published: number } = { published: 0 };
 		try {
 			const { failures, published } = await ListingsService.publishDrafts(
 				appId,
-				options,
+				listingDrafts,
 			);
 			listingResult = { published };
-			for (const language of dirtyListingLangs) {
+			for (const language of listingLangs) {
 				const failure = failures.find((f) => f.language === language);
 				report.push(
 					failure
@@ -4165,7 +4254,7 @@ export class PublishingService {
 		} catch (err) {
 			const detail = errorMessage(err);
 			log.error({ appId, err: detail }, "Failed to publish listings");
-			for (const language of dirtyListingLangs) {
+			for (const language of listingLangs) {
 				report.push({
 					error: detail,
 					kind: "listing",
@@ -4182,83 +4271,62 @@ export class PublishingService {
 		const versionLocResult: { published: number; errors?: string[] } = {
 			published: 0,
 		};
-		if (app.store.type === "app_store") {
-			const editableVersions = await db
-				.select()
-				.from(appVersions)
-				.where(
-					and(
-						eq(appVersions.appId, appId),
-						inArray(appVersions.state, EDITABLE_VERSION_STATES),
-					),
+		for (const pending of versions) {
+			// What this version is about to push, so each can be reported.
+			const refs = pending.drafts
+				.filter(({ changes }) => Object.keys(changes).length > 0)
+				.map(({ draft }) => draft.language);
+			if (pending.version.copyrightDirty && pending.version.copyright)
+				refs.push(COPYRIGHT_REF);
+
+			try {
+				const result = await PublishingService.publishPendingVersion(
+					app,
+					pending,
 				);
+				versionLocResult.published += result.published;
+				const resultErrors: string[] =
+					"errors" in result && result.errors ? result.errors : [];
+				if (resultErrors.length) {
+					versionLocResult.errors = [
+						...(versionLocResult.errors ?? []),
+						...resultErrors,
+					];
+				}
 
-			for (const version of editableVersions) {
-				// What this version is about to push, so each can be reported.
-				const dirtyRefs = (
-					await db
-						.select({ language: versionLocalizations.language })
-						.from(versionLocalizations)
-						.where(
-							and(
-								eq(versionLocalizations.versionId, version.id),
-								eq(versionLocalizations.source, "draft"),
-								eq(versionLocalizations.isDirty, true),
-							),
-						)
-				).map((row) => row.language);
-				if (version.copyrightDirty && version.copyright)
-					dirtyRefs.push(COPYRIGHT_REF);
-
-				try {
-					const result = await PublishingService.publishVersionLocalizations(
-						appId,
-						version.externalId,
+				// Map per-language outcome: a language is failed when its error
+				// string is present, otherwise it published successfully.
+				const errorByLang = new Map<string, string>();
+				for (const e of resultErrors) {
+					const [lang] = e.split(":");
+					if (lang) errorByLang.set(lang.trim(), e);
+				}
+				for (const ref of refs) {
+					const failure = errorByLang.get(ref);
+					report.push(
+						failure
+							? {
+									error: failure,
+									kind: "localization",
+									ref,
+									status: "failed",
+								}
+							: { kind: "localization", ref, status: "published" },
 					);
-					versionLocResult.published += result.published;
-					const resultErrors: string[] =
-						"errors" in result && result.errors ? result.errors : [];
-					if (resultErrors.length) {
-						versionLocResult.errors = [
-							...(versionLocResult.errors ?? []),
-							...resultErrors,
-						];
-					}
-
-					// Map per-language outcome: a language is failed when its error
-					// string is present, otherwise it published successfully.
-					const errorByLang = new Map<string, string>();
-					for (const e of resultErrors) {
-						const [lang] = e.split(":");
-						if (lang) errorByLang.set(lang.trim(), e);
-					}
-					for (const ref of dirtyRefs) {
-						const failure = errorByLang.get(ref);
-						report.push(
-							failure
-								? {
-										error: failure,
-										kind: "localization",
-										ref,
-										status: "failed",
-									}
-								: { kind: "localization", ref, status: "published" },
-						);
-					}
-				} catch (err) {
-					const detail = errorMessage(err);
-					log.error(
-						{ appId, err: detail },
-						"Failed to publish version localizations",
-					);
-					for (const ref of dirtyRefs) {
-						report.push({
-							error: detail,
-							kind: "localization",
-							ref,
-							status: "failed",
-						});
-					}
+				}
+			} catch (err) {
+				const detail = errorMessage(err);
+				log.error(
+					{ appId, err: detail },
+					"Failed to publish version localizations",
+				);
+				for (const ref of refs) {
+					report.push({
+						error: detail,
+						kind: "localization",
+						ref,
+						status: "failed",
+					});
 				}
 			}
 		}

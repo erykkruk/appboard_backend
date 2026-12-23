@@ -133,17 +133,19 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/:language",
 		async ({ body, params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			const draft = await ListingsService.updateDraft(
+			const { undo, ...texts } = body;
+			return ListingsService.updateDraft(
 				params.appId,
 				params.language,
-				body,
+				texts,
+				undo,
 			);
-			return { listing: draft };
 		},
 		{
 			body: updateListingBody,
 			detail: {
-				description: "Auto-save listing draft to local DB",
+				description:
+					"Auto-save listing draft to local DB. `replacedVersionDraft` holds unsent texts of the version editor that the edit replaced",
 				tags: ["Listings"],
 			},
 			params: listingLanguageParams,

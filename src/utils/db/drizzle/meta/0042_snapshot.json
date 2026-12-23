@@ -3605,13 +3605,6 @@
           "notNull": true,
           "default": false
         },
-        "is_leftover": {
-          "name": "is_leftover",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "keywords": {
           "name": "keywords",
           "type": "varchar(255)",
@@ -3623,6 +3616,13 @@
           "type": "varchar(20)",
           "primaryKey": false,
           "notNull": true
+        },
+        "leftover_fields": {
+          "name": "leftover_fields",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "marketing_url": {
           "name": "marketing_url",
