@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
 import Elysia, { t } from "elysia";
 import config from "@/config";
-import { getDeploymentMode } from "@/config/deployment";
+import { getDeploymentMode, isCloud } from "@/config/deployment";
 import { authGuard } from "@/modules/auth";
+import { SettingsService } from "@/modules/settings/settings.service";
 import { ErrorLogService } from "@/modules/system/error-log.service";
 import { db } from "@/utils/db";
 import { runMigrations } from "@/utils/db/migrate";
@@ -18,6 +19,7 @@ const version: string = packageJson.version;
 export async function bootstrap() {
 	log.info("Bootstrapping application...");
 	await runMigrations();
+	await SettingsService.encryptStoredSecrets();
 	await ensureBootstrapAdmin();
 	log.info("Bootstrap complete");
 }
@@ -75,8 +77,10 @@ export const systemController = new Elysia({ prefix: "/system" })
 		async ({ query, workspaceId }) => {
 			if (!workspaceId) buildError("unauthorized", { info: "Auth required" });
 			const parsed = query.limit ? Number.parseInt(query.limit, 10) : 100;
+			// Self-hosted: the reader runs the server, so the whole log is theirs.
 			const logs = await ErrorLogService.recent(
 				Number.isFinite(parsed) ? parsed : 100,
+				isCloud() ? workspaceId : undefined,
 			);
 			return { logs };
 		},

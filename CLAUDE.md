@@ -97,6 +97,8 @@ buildError("notFound", { info: "App not found" });
 
 All errors are typed via the `errors` object. Never throw raw errors.
 
+`errorHandler` records failed requests in `error_logs` with the workspace and user of the request; a validation error is stored as request part, field path and expectation, never with a received value. `GET /api/system/logs` returns the caller's workspace on the hosted edition and the whole server when self-hosted.
+
 ## Multi-tenancy (Workspace Scoping)
 
 All data is workspace-scoped. Every endpoint MUST operate within the authenticated user's workspace context.
@@ -106,6 +108,7 @@ All data is workspace-scoped. Every endpoint MUST operate within the authenticat
 - Every app-scoped endpoint must call `verifyAppOwnership(appId, workspaceId!)` (joins through stores)
 - Service methods that query data MUST filter by `workspaceId` — never return cross-workspace results
 - Settings use `(workspaceId, key)` unique constraint — same key can exist per workspace
+- A setting that holds a secret belongs in `SENSITIVE_KEYS` (`settings.service.ts`): encrypted on save, masked in the list, and `SettingsService.encryptStoredSecrets()` brings stored rows to that form at every start
 
 ### Testing workspace context
 - ALL tests MUST run authenticated via `authRequest()` from `test/setup.ts` (workspace A)

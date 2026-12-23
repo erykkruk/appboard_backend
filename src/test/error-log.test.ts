@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { ArkErrors, type } from "arktype";
+import { DrizzleQueryError } from "drizzle-orm";
 import { scrubSecrets } from "@/modules/system/error-log.service";
 
 describe("scrubSecrets", () => {
@@ -38,6 +40,46 @@ describe("scrubSecrets", () => {
 		const out = scrubSecrets(`token ${jwt} here`);
 		expect(out).not.toContain(jwt);
 		expect(out).toContain("[REDACTED]");
+	});
+
+	it("redacts a PEM block that was cut off", () => {
+		const out = scrubSecrets(
+			"upload failed -----BEGIN PRIVATE KEY-----\nMIGTAg1234\nab",
+		);
+		expect(out).toBe("upload failed [REDACTED]");
+	});
+
+	it("redacts the parameters of a failed query and keeps the query", () => {
+		const { message } = new DrizzleQueryError("insert into t values ($1, $2)", [
+			"first\nvalue",
+			"second",
+		]);
+		expect(scrubSecrets(`Sync failed: ${message}`)).toBe(
+			"Sync failed: Failed query: insert into t values ($1, $2)[REDACTED]",
+		);
+	});
+
+	it("redacts the received value of an ArkType message", () => {
+		const result = type({ id: "string>9", key: "string<5" })({
+			id: "id (1)",
+			key: "sample\nvalue)",
+		});
+		expect(result).toBeInstanceOf(ArkErrors);
+		const out = scrubSecrets(String(result));
+		expect(out).toContain("key must be at most length 4 [REDACTED]");
+		expect(out).not.toContain("sample");
+		expect(out).not.toContain("id (1)");
+	});
+
+	it("redacts the text a JSON parse error quotes", () => {
+		let message = "";
+		try {
+			JSON.parse("samplevalue rest");
+		} catch (err) {
+			message = (err as Error).message;
+		}
+		expect(message).toContain("samplevalue");
+		expect(scrubSecrets(message)).not.toContain("samplevalue");
 	});
 
 	it("leaves ordinary error text untouched", () => {
