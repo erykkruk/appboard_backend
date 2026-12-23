@@ -73,6 +73,8 @@ export type UndoData = {
 type SavedDraft = {
 	/** Texts an undo left alone: somebody has saved another one since. */
 	changedSince?: ListingField[];
+	/** The language is gone: its last text was cleared and the store has none. */
+	isRemoved?: true;
 	listing: ListingRow;
 	/** Unsent texts of the version editor that are gone now. */
 	replacedVersionDraft?: ListingText;
@@ -567,11 +569,13 @@ export class ListingsService {
 						source: "draft",
 					})
 					.returning();
-		if (!remote) await ListingsService.dropClearedLanguage(tx, listing, data);
+		const isRemoved =
+			!remote && (await ListingsService.dropClearedLanguage(tx, listing, data));
 
 		return {
 			listing,
 			...(changedSince.length > 0 ? { changedSince } : {}),
+			...(isRemoved ? { isRemoved } : {}),
 			...(Object.keys(replacedVersionDraft).length > 0
 				? { replacedVersionDraft }
 				: {}),
@@ -587,11 +591,12 @@ export class ListingsService {
 		tx: Transaction,
 		draft: ListingRow,
 		data: UpdateDraftData,
-	) {
+	): Promise<boolean> {
 		const isCleared =
 			LISTING_FIELDS.some((field) => data[field] === "") &&
 			LISTING_FIELDS.every((field) => !draft[field]);
 		if (isCleared) await tx.delete(listings).where(eq(listings.id, draft.id));
+		return isCleared;
 	}
 
 	static async getDraftDiffs(appId: string) {

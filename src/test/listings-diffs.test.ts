@@ -238,6 +238,10 @@ describe("Listings diffs", () => {
 						eq(listings.source, "draft"),
 					),
 				);
+			const { isRemoved = false } = (await res.json()) as {
+				isRemoved?: boolean;
+			};
+			expect(isRemoved).toBe(rows.length === 0);
 			return rows.length;
 		};
 		expect(await save("de", { shortDesc: "Kurz", title: "Titel" })).toBe(1);
