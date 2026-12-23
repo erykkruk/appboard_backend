@@ -57,8 +57,9 @@ export function toVersionText(
 }
 
 /**
- * The text of a language as the next publish leaves it in the store: what waits
- * in the listing is sent first, what waits in the version after it.
+ * The text of a language as the next push leaves it in the store: what waits in
+ * the listing is sent first, what waits in the version after it. A text that a
+ * push holds back because it may be out of date does not get there.
  */
 export function textToPublish(
 	listing: { draft: ListingRow | null; remote: ListingRow | null },
@@ -73,7 +74,10 @@ export function textToPublish(
 			[listing.draft, listing.draft?.[key], listing.remote?.[key]],
 		] as const;
 		const edited = waiting.find(
-			([draft, next, live]) => draft?.isDirty && !sameText(next, live),
+			([draft, next, live]) =>
+				draft?.isDirty &&
+				!sameText(next, live) &&
+				!("leftoverFields" in draft && draft.leftoverFields.includes(key)),
 		);
 		const value = edited ? edited[1] : (store ?? listing.draft?.[key]);
 		if (value != null) text[key] = value;

@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/utils/db";
 import { apps } from "@/utils/db/schema";
+import { buildError } from "@/utils/errors";
 
 export type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -30,6 +31,29 @@ export const OTHERS_SAVED = "(the other changes of this language were saved)";
 /** Why a read of the store was refused or dropped. */
 export const PUBLISH_RUNNING =
 	"Changes of this app are being published. Sync again when that is done.";
+
+const appsPublishing = new Set<string>();
+
+/**
+ * One publish of an app at a time. Each sends the texts of its own start, so of
+ * two at once the one that began first could put its older text over a newer one.
+ */
+export async function publishAlone<T>(
+	appId: string,
+	publish: () => Promise<T>,
+): Promise<T> {
+	if (appsPublishing.has(appId)) {
+		buildError("publishRunning", {
+			info: "Changes of this app are being published already. Try again when that is done.",
+		});
+	}
+	appsPublishing.add(appId);
+	try {
+		return await publish();
+	} finally {
+		appsPublishing.delete(appId);
+	}
+}
 
 const publishes = new Map<string, { ended: number; running: number }>();
 
