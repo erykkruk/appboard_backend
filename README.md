@@ -3,7 +3,7 @@
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue.svg)](LICENSE)
 [![CI](https://github.com/erykkruk/appboard-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/erykkruk/appboard-backend/actions/workflows/ci.yml)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg)](https://www.typescriptlang.org/)
-[![Bun](https://img.shields.io/badge/Bun-1.3-black.svg)](https://bun.sh/)
+[![Bun](https://img.shields.io/badge/Bun-1.4-black.svg)](https://bun.sh/)
 
 > Open-source ASO (App Store Optimization) management backend — connect App Store Connect & Google Play, sync metadata, manage listings, screenshots, reviews, and publish via one API.
 
@@ -92,7 +92,7 @@ docker compose -f compose.selfhost.yaml up -d
 
 ### Prerequisites
 
-- [Bun](https://bun.sh/) `>= 1.3`
+- [Bun](https://bun.sh/) `>= 1.4`
 - [PostgreSQL](https://www.postgresql.org/) `>= 18` (or use the bundled `docker-compose.yml`)
 - (Optional) App Store Connect API key — for App Store integration
 - (Optional) Google Play service account JSON — for Google Play integration
@@ -221,7 +221,7 @@ src/
 
 | Category | Technology | Version |
 |---|---|---|
-| Runtime | [Bun](https://bun.sh/) | 1.3.x |
+| Runtime | [Bun](https://bun.sh/) | 1.4.x |
 | Framework | [Elysia](https://elysiajs.com/) | 1.4.x |
 | Database | [PostgreSQL](https://www.postgresql.org/) | 18 |
 | ORM | [Drizzle ORM](https://orm.drizzle.team/) | 0.45.x |
