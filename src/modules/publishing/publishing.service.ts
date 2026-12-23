@@ -408,6 +408,8 @@ export interface PublishAllResult {
 	report: PublishReportItem[];
 	/** False when it was not asked for, and when a change or the submission was refused. */
 	submittedForReview: boolean;
+	/** Languages left out on request (`skipLeftovers`): their drafts still wait. */
+	leftovers?: string[];
 	/** Why the submission failed. The changes in `report` are in the store all the same. */
 	submitError?: string;
 	versionLocalizations: { errors?: string[]; published: number };
@@ -445,7 +447,11 @@ export class PublishingService {
 					if (draft[field] != null && !sameText(draft[field], remote?.[field]))
 						changedFields.push(field);
 				}
-				return { fields: changedFields, language: draft.language };
+				return {
+					fields: changedFields,
+					language: draft.language,
+					...(draft.isLeftover ? { isLeftover: true } : {}),
+				};
 			})
 			.filter((c) => c.fields.length > 0);
 
@@ -661,6 +667,10 @@ export class PublishingService {
 			const onSaleInfo =
 				appInfos.find((info) => !isEditableVersion(info)) ?? appInfos[0];
 
+			// The version the listing belongs to, as in the listing sync.
+			const listingVersion =
+				ascVersions.find(isEditableVersion) ?? ascVersions[0];
+
 			let synced = 0;
 			const now = new Date();
 
@@ -731,38 +741,36 @@ export class PublishingService {
 					const locale = attrs.locale as string;
 					ascLocales.push(locale);
 					const infoLoc = infoLocByLang?.get(locale);
+					const versionText = {
+						description: (attrs.description as string) ?? "",
+						keywords: (attrs.keywords as string) ?? "",
+						marketingUrl: (attrs.marketingUrl as string) ?? "",
+						promotionalText: (attrs.promotionalText as string) ?? "",
+						supportUrl: (attrs.supportUrl as string) ?? "",
+						whatsNew: (attrs.whatsNew as string) ?? "",
+					};
+					const nameText = {
+						subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
+						title: (infoLoc?.attributes?.name as string) ?? "",
+					};
+					const read = {
+						...versionText,
+						...nameText,
+						externalId: loc.id,
+						syncedAt: now,
+					};
 
 					const [remote] = await db
 						.insert(versionLocalizations)
 						.values({
+							...read,
 							appId,
-							description: (attrs.description as string) ?? "",
-							externalId: loc.id,
-							keywords: (attrs.keywords as string) ?? "",
 							language: locale,
-							marketingUrl: (attrs.marketingUrl as string) ?? "",
-							promotionalText: (attrs.promotionalText as string) ?? "",
 							source: "remote",
-							subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-							supportUrl: (attrs.supportUrl as string) ?? "",
-							syncedAt: now,
-							title: (infoLoc?.attributes?.name as string) ?? "",
 							versionId: dbVersion.id,
-							whatsNew: (attrs.whatsNew as string) ?? "",
 						})
 						.onConflictDoUpdate({
-							set: {
-								description: (attrs.description as string) ?? "",
-								externalId: loc.id,
-								keywords: (attrs.keywords as string) ?? "",
-								marketingUrl: (attrs.marketingUrl as string) ?? "",
-								promotionalText: (attrs.promotionalText as string) ?? "",
-								subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-								supportUrl: (attrs.supportUrl as string) ?? "",
-								syncedAt: now,
-								title: (infoLoc?.attributes?.name as string) ?? "",
-								whatsNew: (attrs.whatsNew as string) ?? "",
-							},
+							set: read,
 							target: [
 								versionLocalizations.versionId,
 								versionLocalizations.language,
@@ -774,6 +782,13 @@ export class PublishingService {
 						remotesBefore.find((r) => r.language === locale),
 						remote,
 					);
+					// Or the listing, the Publish page and the diffs go on showing an
+					// older text as the one in the store.
+					if (v === listingVersion)
+						await ListingsService.saveVersionStoreText(appId, locale, {
+							...versionText,
+							...(infoLoc ? nameText : {}),
+						});
 				}
 
 				// Remove localizations that no longer exist in ASC
@@ -1514,7 +1529,10 @@ export class PublishingService {
 				if (value !== undefined && !sameText(value, base[field]))
 					edited[field] = value;
 			}
-			await overrideListingDraft(appId, remoteLoc.language, edited);
+			await overrideListingDraft(appId, remoteLoc.language, edited, {
+				before: base,
+				store: remoteLoc,
+			});
 		}
 
 		log.info(
@@ -1743,7 +1761,7 @@ export class PublishingService {
 					);
 
 				if (dbVersion.isEditable) {
-					await ListingsService.saveSentVersionText(
+					await ListingsService.saveVersionStoreText(
 						appId,
 						draft.language,
 						{
@@ -1874,10 +1892,10 @@ export class PublishingService {
 	}
 
 	/**
-	 * Push every text change of the app to App Store Connect: the listing drafts
-	 * and the drafts of each version that can still be edited. Used by the "Push
-	 * to App Store" flow, whose preview lists both. Returns the aggregate
-	 * published count + any errors.
+	 * Push the text changes of the app to App Store Connect: the listing drafts
+	 * and the drafts of each version that can still be edited. Listing drafts from
+	 * before 0.30.5 stay: this route never sent them, so nobody expects it to.
+	 * Returns the aggregate published count + any errors.
 	 */
 	static async publishAllDirtyLocalizations(appId: string) {
 		const app = await PublishingService.getAppWithStore(appId);
@@ -1889,7 +1907,17 @@ export class PublishingService {
 		let published = 0;
 		const errors: string[] = [];
 
-		// The version drafts first, as in publishAll: the last edit has to win.
+		// The listing drafts first, as in publishAll. An edit in one editor also
+		// replaces the waiting draft of the other, so both send the last edit.
+		try {
+			const result = await ListingsService.publishDrafts(appId, {
+				skipLeftovers: true,
+			});
+			published += result.published;
+			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
+		} catch (err) {
+			errors.push(errorMessage(err));
+		}
 		const editableVersions = await db
 			.select({ externalId: appVersions.externalId })
 			.from(appVersions)
@@ -1912,13 +1940,6 @@ export class PublishingService {
 			}
 		}
 
-		try {
-			const result = await ListingsService.publishDrafts(appId);
-			published += result.published;
-			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
-		} catch (err) {
-			errors.push(errorMessage(err));
-		}
 		return { errors, published };
 	}
 
@@ -3641,9 +3662,13 @@ export class PublishingService {
 		return { deleted };
 	}
 
+	/**
+	 * `skipLeftovers` leaves out the listing drafts from before 0.30.5, for every
+	 * place where nobody has just read both texts.
+	 */
 	static async publishAll(
 		appId: string,
-		options?: { submitForReview?: boolean },
+		options?: { skipLeftovers?: boolean; submitForReview?: boolean },
 	): Promise<PublishAllResult> {
 		const app = await PublishingService.getAppWithStore(appId);
 
@@ -3651,10 +3676,60 @@ export class PublishingService {
 		// every publish unit is wrapped in its own try/catch and recorded here.
 		const report: PublishReportItem[] = [];
 
+		// --- Listings (per dirty draft language) ---
+		// Capture the languages we are about to publish so the report can record
+		// each one individually even though ListingsService.publish is batched.
+		const dirtyListingLangs = (
+			await db
+				.select({ language: listings.language })
+				.from(listings)
+				.where(
+					and(
+						eq(listings.appId, appId),
+						eq(listings.isDirty, true),
+						eq(listings.source, "draft"),
+						options?.skipLeftovers ? eq(listings.isLeftover, false) : undefined,
+					),
+				)
+		).map((row) => row.language);
+
+		let listingResult: { published: number } = { published: 0 };
+		try {
+			const { failures, published } = await ListingsService.publishDrafts(
+				appId,
+				options,
+			);
+			listingResult = { published };
+			for (const language of dirtyListingLangs) {
+				const failure = failures.find((f) => f.language === language);
+				report.push(
+					failure
+						? {
+								error: failure.error,
+								kind: "listing",
+								ref: language,
+								status: "failed",
+							}
+						: { kind: "listing", ref: language, status: "published" },
+				);
+			}
+		} catch (err) {
+			const detail = errorMessage(err);
+			log.error({ appId, err: detail }, "Failed to publish listings");
+			for (const language of dirtyListingLangs) {
+				report.push({
+					error: detail,
+					kind: "listing",
+					ref: language,
+					status: "failed",
+				});
+			}
+		}
+
 		// --- Version drafts of App Store apps ---
-		// Before the listing drafts: an edit in the version editor also replaces
-		// the text of a waiting listing draft, so where the two still differ the
-		// listing was edited later, and the last edit has to win.
+		// After the listing drafts, so the history records the text the store had.
+		// An edit in one editor also replaces the waiting draft of the other, so
+		// both send the last edit.
 		const versionLocResult: { published: number; errors?: string[] } = {
 			published: 0,
 		};
@@ -3739,53 +3814,6 @@ export class PublishingService {
 			}
 		}
 
-		// --- Listings (per dirty draft language) ---
-		// Capture the languages we are about to publish so the report can record
-		// each one individually even though ListingsService.publish is batched.
-		const dirtyListingLangs = (
-			await db
-				.select({ language: listings.language })
-				.from(listings)
-				.where(
-					and(
-						eq(listings.appId, appId),
-						eq(listings.isDirty, true),
-						eq(listings.source, "draft"),
-					),
-				)
-		).map((row) => row.language);
-
-		let listingResult: { published: number } = { published: 0 };
-		try {
-			const { failures, published } =
-				await ListingsService.publishDrafts(appId);
-			listingResult = { published };
-			for (const language of dirtyListingLangs) {
-				const failure = failures.find((f) => f.language === language);
-				report.push(
-					failure
-						? {
-								error: failure.error,
-								kind: "listing",
-								ref: language,
-								status: "failed",
-							}
-						: { kind: "listing", ref: language, status: "published" },
-				);
-			}
-		} catch (err) {
-			const detail = errorMessage(err);
-			log.error({ appId, err: detail }, "Failed to publish listings");
-			for (const language of dirtyListingLangs) {
-				report.push({
-					error: detail,
-					kind: "listing",
-					ref: language,
-					status: "failed",
-				});
-			}
-		}
-
 		// --- Assets (per dirty asset) ---
 		const dirtyAssets = await db
 			.select({
@@ -3819,12 +3847,23 @@ export class PublishingService {
 		}
 
 		const failed = report.filter((r) => r.status === "failed").length;
+		// Last, because a version draft may have sent the same text.
+		const leftovers = options?.skipLeftovers
+			? await ListingsService.getLeftoverLanguages(appId)
+			: [];
 
 		// Submit for review if requested (App Store only). Not with a refused
-		// change: Apple would review a version the user did not approve.
+		// change: Apple would review a version the user did not approve. Nor with
+		// a text left out: a version in review takes no more changes.
 		let submittedForReview = false;
 		let submitError: string | undefined;
 		if (
+			options?.submitForReview === true &&
+			app.store.type === "app_store" &&
+			leftovers.length > 0
+		) {
+			submitError = `Older texts are still waiting (${leftovers.join(", ")}). Publish or discard them on the Publish page first.`;
+		} else if (
 			options?.submitForReview === true &&
 			app.store.type === "app_store" &&
 			failed === 0
@@ -3851,6 +3890,7 @@ export class PublishingService {
 
 		return {
 			assets: assetResult,
+			...(leftovers.length > 0 ? { leftovers } : {}),
 			listings: listingResult,
 			report,
 			submittedForReview,

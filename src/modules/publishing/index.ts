@@ -174,6 +174,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 			await verifyAppOwnership(params.appId, workspaceId!);
 			return keepConnection({ request, server }, () =>
 				PublishingService.publishAll(params.appId, {
+					skipLeftovers: body?.skipLeftovers,
 					submitForReview: body?.submitForReview,
 				}),
 			);
@@ -181,6 +182,12 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		{
 			body: t.Optional(
 				t.Object({
+					skipLeftovers: t.Optional(
+						t.Boolean({
+							description:
+								"Leave out the App Store listing drafts that were saved before AppBoard 0.30.5; the answer names their languages in `leftovers`",
+						}),
+					),
 					submitForReview: t.Optional(t.Boolean()),
 				}),
 			),
@@ -872,7 +879,7 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 		{
 			detail: {
 				description:
-					"Push ALL pending texts (listing drafts and every editable version) to App Store Connect; answers 502 with the reasons when any language was refused",
+					"Push the pending texts (listing drafts and every editable version) to App Store Connect; listing drafts saved before AppBoard 0.30.5 are left out. Answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: appIdParams,

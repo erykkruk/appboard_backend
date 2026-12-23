@@ -2,7 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { EDITABLE_VERSION_STATES } from "@/providers/app-store";
 import { db } from "@/utils/db";
 import { appVersions, listings, versionLocalizations } from "@/utils/db/schema";
-import { untouchedFields } from "./draft-sync";
+import { sameText, untouchedFields } from "./draft-sync";
 
 /**
  * The App Store text of a language is kept twice: in `listings` and per version
@@ -22,6 +22,7 @@ const VERSION_FIELDS = {
 
 type ListingField = keyof typeof VERSION_FIELDS;
 type VersionField = (typeof VERSION_FIELDS)[ListingField];
+type ListingRow = typeof listings.$inferSelect;
 type VersionRow = typeof versionLocalizations.$inferSelect;
 
 const LISTING_KEYS = Object.keys(VERSION_FIELDS) as ListingField[];
@@ -106,6 +107,22 @@ export async function saveSentTextToVersions(
 }
 
 /**
+ * Whether an edit also replaces the text that waits in the other editor, so
+ * that both send the last one. Going back to the store text only takes back
+ * the same edit there: a different text that waits is somebody's work.
+ */
+function replacesWaiting(text: {
+	before: unknown;
+	next: string;
+	store: unknown;
+	waiting: unknown;
+}): boolean {
+	return (
+		!sameText(text.next, text.store) || sameText(text.waiting, text.before)
+	);
+}
+
+/**
  * An edit in the version editor also replaces the text a waiting listing draft
  * would send, so a later push of the listing cannot bring the older text back.
  */
@@ -113,18 +130,84 @@ export async function overrideListingDraft(
 	appId: string,
 	language: string,
 	edited: Partial<Record<VersionField, string>>,
+	{ before, store }: { before: VersionRow; store: VersionRow },
 ): Promise<void> {
-	const text = toListingText(edited);
-	if (Object.keys(text).length === 0) return;
-	await db
-		.update(listings)
-		.set(text)
+	if (Object.keys(edited).length === 0) return;
+	const isWaiting = and(
+		eq(listings.appId, appId),
+		eq(listings.language, language),
+		eq(listings.source, "draft"),
+		eq(listings.isDirty, true),
+	);
+	const [draft] = await db.select().from(listings).where(isWaiting).limit(1);
+	if (!draft) return;
+
+	const text: Partial<Record<ListingField, string>> = {};
+	for (const key of LISTING_KEYS) {
+		const field = VERSION_FIELDS[key];
+		const next = edited[field];
+		if (
+			next !== undefined &&
+			replacesWaiting({
+				before: before[field],
+				next,
+				store: store[field],
+				waiting: draft[key],
+			})
+		)
+			text[key] = next;
+	}
+	if (Object.keys(text).length > 0)
+		await db.update(listings).set(text).where(isWaiting);
+}
+
+/**
+ * The other way round: an edit of the listing also replaces the text a waiting
+ * version draft would send, so the next push cannot bring the older text back.
+ */
+export async function overrideVersionDrafts(
+	appId: string,
+	language: string,
+	edited: Partial<Record<ListingField, string>>,
+	{
+		before,
+		store,
+	}: { before: ListingRow | undefined; store: ListingRow | undefined },
+): Promise<void> {
+	if (Object.keys(edited).length === 0) return;
+	const waiting = await db
+		.select({ draft: versionLocalizations })
+		.from(versionLocalizations)
+		.innerJoin(appVersions, eq(versionLocalizations.versionId, appVersions.id))
 		.where(
 			and(
-				eq(listings.appId, appId),
-				eq(listings.language, language),
-				eq(listings.source, "draft"),
-				eq(listings.isDirty, true),
+				eq(appVersions.appId, appId),
+				inArray(appVersions.state, EDITABLE_VERSION_STATES),
+				eq(versionLocalizations.language, language),
+				eq(versionLocalizations.source, "draft"),
+				eq(versionLocalizations.isDirty, true),
 			),
 		);
+	for (const { draft } of waiting) {
+		const text: Partial<Record<VersionField, string>> = {};
+		for (const key of LISTING_KEYS) {
+			const field = VERSION_FIELDS[key];
+			const next = edited[key];
+			if (
+				next !== undefined &&
+				replacesWaiting({
+					before: before?.[key],
+					next,
+					store: store?.[key],
+					waiting: draft[field],
+				})
+			)
+				text[field] = next;
+		}
+		if (Object.keys(text).length > 0)
+			await db
+				.update(versionLocalizations)
+				.set(text)
+				.where(eq(versionLocalizations.id, draft.id));
+	}
 }
