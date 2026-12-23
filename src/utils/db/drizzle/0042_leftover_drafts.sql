@@ -1,6 +1,7 @@
 ALTER TABLE "listings" ADD COLUMN "leftover_fields" jsonb DEFAULT '[]'::jsonb NOT NULL;--> statement-breakpoint
 -- "Push to App Store" left the listing drafts behind until now and called it done.
 -- It sends them from this version on, but not these: the store may have a newer text.
+-- Without video_url: the App Store has no such field, so nobody could compare it.
 UPDATE "listings" SET "leftover_fields" = "waiting"."fields"
 FROM (
 	SELECT "draft"."id", jsonb_agg("text"."field") AS "fields"
@@ -20,7 +21,6 @@ FROM (
 		('shortDesc', "draft"."short_desc", "remote"."short_desc"),
 		('supportUrl', "draft"."support_url", "remote"."support_url"),
 		('title', "draft"."title", "remote"."title"),
-		('videoUrl', "draft"."video_url", "remote"."video_url"),
 		('whatsNew', "draft"."whats_new", "remote"."whats_new")
 	) AS "text" ("field", "draft", "store")
 	WHERE "stores"."type" = 'app_store'
