@@ -9,6 +9,9 @@ import { ListingsService } from "@/modules/listings/listings.service";
 import {
 	moveUntouchedVersionDraft,
 	overrideListingDraft,
+	textToPublish,
+	toListingText,
+	toVersionText,
 	VERSION_LOC_FIELDS,
 } from "@/modules/listings/version-text";
 import { PrivacyDeclarationService } from "@/modules/privacy-declaration/privacy-declaration.service";
@@ -75,6 +78,13 @@ const IN_PROGRESS_SUBMISSION_STATES = [
  */
 const REVIEW_READY_MAX_ATTEMPTS = 6;
 const REVIEW_READY_POLL_INTERVAL_MS = 5_000;
+
+/** Store texts older than this are read again before they are shown. */
+const STORE_TEXT_MAX_AGE_MS = 10 * 60_000;
+/** Pause after the store refused such a read. */
+const STORE_TEXT_RETRY_MS = 60_000;
+/** A page waits this long for it and then shows the last texts. */
+const STORE_TEXT_WAIT_MS = 10_000;
 
 function suggestNextVersion(versionString: string): string {
 	const parts = versionString.split(".");
@@ -417,6 +427,7 @@ export interface PublishAllResult {
 
 export class PublishingService {
 	static async getOverview(appId: string) {
+		await PublishingService.refreshStoreTexts(appId);
 		const app = await PublishingService.getAppWithStore(appId);
 
 		// Listing changes
@@ -619,7 +630,14 @@ export class PublishingService {
 		};
 	}
 
-	static async syncVersions(appId: string) {
+	/**
+	 * `listingOnly` reads the texts of the version the listing belongs to and
+	 * leaves out those of the older versions, which takes one request each.
+	 */
+	static async syncVersions(
+		appId: string,
+		{ listingOnly = false }: { listingOnly?: boolean } = {},
+	): Promise<{ error?: string; source: "cache" | "live"; synced: number }> {
 		const app = await PublishingService.getAppWithStore(appId);
 
 		if (app.store.type !== "app_store" || !app.store.credentials) {
@@ -642,6 +660,9 @@ export class PublishingService {
 			if (!ascVersions.length) {
 				return { source: "live" as const, synced: 0 };
 			}
+			// The version the listing belongs to, as in the listing sync.
+			const listingVersion =
+				ascVersions.find(isEditableVersion) ?? ascVersions[0];
 
 			// Fetch appInfo localizations for title/subtitle. A version being
 			// prepared has its own app info, next to the one on sale.
@@ -649,8 +670,13 @@ export class PublishingService {
 				`apps/${app.externalId}/appInfos`,
 			);
 			const appInfos = (infoData ?? []) as ApiResource[];
+			const infoOf = (version: ApiResource): ApiResource | undefined =>
+				isEditableVersion(version)
+					? currentAppInfo(appInfos)
+					: (appInfos.find((info) => !isEditableVersion(info)) ?? appInfos[0]);
 			const infoLocsByInfo = new Map<string, Map<string, ApiResource>>();
 			for (const info of appInfos) {
+				if (listingOnly && info !== infoOf(listingVersion)) continue;
 				const { data: infoLocs } = await readAll(
 					`appInfos/${info.id}/appInfoLocalizations`,
 				);
@@ -664,12 +690,6 @@ export class PublishingService {
 					),
 				);
 			}
-			const onSaleInfo =
-				appInfos.find((info) => !isEditableVersion(info)) ?? appInfos[0];
-
-			// The version the listing belongs to, as in the listing sync.
-			const listingVersion =
-				ascVersions.find(isEditableVersion) ?? ascVersions[0];
 
 			let synced = 0;
 			const now = new Date();
@@ -717,8 +737,9 @@ export class PublishingService {
 					})
 					.returning();
 
-				const versionInfo = isEditable ? currentAppInfo(appInfos) : onSaleInfo;
-				const infoLocByLang = infoLocsByInfo.get(versionInfo?.id);
+				if (listingOnly && v !== listingVersion) continue;
+
+				const infoLocByLang = infoLocsByInfo.get(infoOf(v)?.id ?? "");
 
 				// Fetch localizations for this version
 				const { data: versionLocs } = await readAll(
@@ -785,9 +806,17 @@ export class PublishingService {
 					// Or the listing, the Publish page and the diffs go on showing an
 					// older text as the one in the store.
 					if (v === listingVersion)
-						await ListingsService.saveVersionStoreText(appId, locale, {
-							...versionText,
-							...(infoLoc ? nameText : {}),
+						await ListingsService.saveStoreText(appId, locale, {
+							...toListingText({
+								...versionText,
+								...(infoLoc ? nameText : {}),
+							}),
+							...(infoLoc
+								? {
+										privacyUrl:
+											(infoLoc.attributes.privacyPolicyUrl as string) ?? "",
+									}
+								: {}),
 						});
 				}
 
@@ -823,12 +852,75 @@ export class PublishingService {
 				.set({ lastSyncedAt: new Date() })
 				.where(eq(apps.id, appId));
 
-			log.info({ appId, synced }, "Synced versions from ASC");
+			PublishingService.storeTextReads.set(appId, {
+				done: Promise.resolve(),
+				until: Date.now() + STORE_TEXT_MAX_AGE_MS,
+			});
+			log.info({ appId, listingOnly, synced }, "Synced versions from ASC");
 			return { source: "live" as const, synced };
 		} catch (err) {
 			log.warn({ appId, err }, "Could not sync versions from ASC, using cache");
-			return { source: "cache" as const, synced: 0 };
+			return {
+				error: extractAscError(err),
+				source: "cache" as const,
+				synced: 0,
+			};
 		}
+	}
+
+	/** Per app: the last read of its store texts and until when it is good. */
+	private static readonly storeTextReads = new Map<
+		string,
+		{ done: Promise<unknown>; until: number }
+	>();
+
+	/**
+	 * Read the store texts again before a person or an agent works with them. An
+	 * old copy shown as the text in the store gets approved, and the publish then
+	 * replaces a newer text that nobody saw. Never fails and never waits long: a
+	 * store that does not answer must not keep a page from opening.
+	 */
+	static async refreshStoreTexts(appId: string): Promise<void> {
+		let read = PublishingService.storeTextReads.get(appId);
+		if (!read || read.until <= Date.now()) {
+			const started = {
+				done: PublishingService.readStoreTexts(appId)
+					.catch((err) => {
+						log.warn(
+							{ appId, err: errorMessage(err) },
+							"Could not read the store texts again, using the last ones",
+						);
+						return 0;
+					})
+					.then((goodForMs) => {
+						started.until = Date.now() + goodForMs;
+					}),
+				until: Number.POSITIVE_INFINITY,
+			};
+			read = started;
+			PublishingService.storeTextReads.set(appId, read);
+		}
+		await Promise.race([read.done, sleep(STORE_TEXT_WAIT_MS)]);
+	}
+
+	private static async readStoreTexts(appId: string): Promise<number> {
+		const app = await PublishingService.getAppWithStore(appId);
+		if (app.store.connectionMode !== "api") return 0;
+		if (app.store.type === "app_store") {
+			const { error } = await PublishingService.syncVersions(appId, {
+				listingOnly: true,
+			});
+			return error ? STORE_TEXT_RETRY_MS : STORE_TEXT_MAX_AGE_MS;
+		}
+		// Reading Google Play opens an edit, and that ends the edit in which a
+		// publish or an upload of the same account is running. So the texts of the
+		// other stores are read here only when there are none yet.
+		const known = await db.$count(
+			listings,
+			and(eq(listings.appId, appId), eq(listings.source, "remote")),
+		);
+		if (known === 0) await ListingsService.syncFromStore(appId);
+		return 0;
 	}
 
 	static async listVersions(appId: string) {
@@ -1761,15 +1853,15 @@ export class PublishingService {
 					);
 
 				if (dbVersion.isEditable) {
-					await ListingsService.saveVersionStoreText(
+					await ListingsService.saveStoreText(
 						appId,
 						draft.language,
-						{
+						toListingText({
 							...versionLocAttrs,
 							...(titleRefusal === null
 								? { subtitle: infoAttrs.subtitle, title: infoAttrs.name }
 								: {}),
-						},
+						}),
 						listingDrafts.find((l) => l.language === draft.language),
 					);
 				}
@@ -3073,23 +3165,46 @@ export class PublishingService {
 		sourceLanguage: string,
 		targetLanguage: string,
 	): Promise<void> {
+		const [dbVersion] = isAppStore
+			? await db
+					.select()
+					.from(appVersions)
+					.where(
+						and(
+							eq(appVersions.appId, appId),
+							eq(appVersions.externalId, versionId),
+						),
+					)
+					.limit(1)
+			: [];
+		const versionLocs = dbVersion
+			? await db
+					.select()
+					.from(versionLocalizations)
+					.where(eq(versionLocalizations.versionId, dbVersion.id))
+			: [];
+		const versionText = (language: string, source: "draft" | "remote") =>
+			versionLocs.find((l) => l.language === language && l.source === source);
+
+		const source = textToPublish(
+			await ListingsService.getByLanguage(appId, sourceLanguage),
+			{
+				draft: versionText(sourceLanguage, "draft"),
+				remote: versionText(sourceLanguage, "remote"),
+			},
+		);
+		const copied = {
+			fullDesc: source.fullDesc,
+			keywords: source.keywords,
+			promoText: source.promoText || undefined,
+			shortDesc: source.shortDesc,
+			title: source.title,
+			whatsNew: source.whatsNew || undefined,
+		};
+
 		// Listings text metadata (both stores keep listing text here).
 		try {
-			const { remote: sourceRemote, draft: sourceDraft } =
-				await ListingsService.getByLanguage(appId, sourceLanguage);
-			const source = sourceDraft?.isDirty
-				? sourceDraft
-				: (sourceRemote ?? sourceDraft);
-			if (source) {
-				await ListingsService.updateDraft(appId, targetLanguage, {
-					fullDesc: source.fullDesc ?? undefined,
-					keywords: source.keywords ?? undefined,
-					promoText: source.promoText || undefined,
-					shortDesc: source.shortDesc ?? undefined,
-					title: source.title ?? undefined,
-					whatsNew: source.whatsNew || undefined,
-				});
-			}
+			await ListingsService.updateDraft(appId, targetLanguage, copied);
 		} catch (err) {
 			log.warn(
 				{ appId, err, sourceLanguage, targetLanguage },
@@ -3097,57 +3212,16 @@ export class PublishingService {
 			);
 		}
 
-		if (!isAppStore) return;
-
-		// App Store version localizations: subtitle/description/keywords/
-		// promotionalText/whatsNew live on versionLocalizations.
+		// The version keeps its own copy of the text.
+		const target = versionText(targetLanguage, "remote");
+		if (!target?.externalId) return;
 		try {
-			const [dbVersion] = await db
-				.select()
-				.from(appVersions)
-				.where(
-					and(
-						eq(appVersions.appId, appId),
-						eq(appVersions.externalId, versionId),
-					),
-				)
-				.limit(1);
-
-			if (!dbVersion) return;
-
-			const versionLocs = await db
-				.select()
-				.from(versionLocalizations)
-				.where(eq(versionLocalizations.versionId, dbVersion.id));
-
-			const pick = (language: string, source: "draft" | "remote") =>
-				versionLocs.find(
-					(l) =>
-						l.language === language &&
-						l.source === source &&
-						// A draft that was sent is as old as that publish.
-						(source === "remote" || l.isDirty),
-				);
-
-			const sourceLoc =
-				pick(sourceLanguage, "draft") ?? pick(sourceLanguage, "remote");
-			const targetRemote = pick(targetLanguage, "remote");
-
-			if (sourceLoc && targetRemote?.externalId) {
-				await PublishingService.updateVersionLocalization(
-					appId,
-					versionId,
-					targetRemote.externalId,
-					{
-						description: sourceLoc.description ?? undefined,
-						keywords: sourceLoc.keywords ?? undefined,
-						promotionalText: sourceLoc.promotionalText || undefined,
-						subtitle: sourceLoc.subtitle ?? undefined,
-						title: sourceLoc.title ?? undefined,
-						whatsNew: sourceLoc.whatsNew || undefined,
-					},
-				);
-			}
+			await PublishingService.updateVersionLocalization(
+				appId,
+				versionId,
+				target.externalId,
+				toVersionText(copied),
+			);
 		} catch (err) {
 			log.warn(
 				{ appId, err, sourceLanguage, targetLanguage },

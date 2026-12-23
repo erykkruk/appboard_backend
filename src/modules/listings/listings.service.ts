@@ -12,11 +12,7 @@ import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
 import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 import { sameText, stillHolds, untouchedFields } from "./draft-sync";
-import {
-	overrideVersionDrafts,
-	saveSentTextToVersions,
-	toListingText,
-} from "./version-text";
+import { overrideVersionDrafts, saveSentTextToVersions } from "./version-text";
 
 const log = createLogger("listings-service");
 
@@ -336,22 +332,28 @@ export class ListingsService {
 	 * the listing has the same. `draftBefore` is the listing draft at the start of
 	 * a publish: what was edited since then is newer than the text that was sent.
 	 */
-	static async saveVersionStoreText(
+	static async saveStoreText(
 		appId: string,
 		language: string,
-		versionText: Parameters<typeof toListingText>[0],
+		text: Partial<Record<(typeof LISTING_FIELDS)[number], string>>,
 		draftBefore?: ListingRow | null,
 	) {
-		const text = toListingText(versionText);
 		if (Object.keys(text).length === 0) return;
 		const { remote } = await ListingsService.getByLanguage(appId, language);
-		if (!remote) return;
+		const live = { ...text, syncedAt: new Date() };
 		const [after] = await db
-			.update(listings)
-			.set(text)
-			.where(eq(listings.id, remote.id))
+			.insert(listings)
+			.values({ ...live, appId, language, source: "remote" })
+			.onConflictDoUpdate({
+				set: live,
+				target: [listings.appId, listings.language, listings.source],
+			})
 			.returning();
-		await ListingsService.moveUntouchedDraftFields(remote, after, draftBefore);
+		await ListingsService.moveUntouchedDraftFields(
+			remote ?? undefined,
+			after,
+			draftBefore,
+		);
 	}
 
 	/**

@@ -43,6 +43,43 @@ export function toListingText(
 	return mapped;
 }
 
+/** And back, under the names a version uses. */
+export function toVersionText(
+	text: Partial<Record<ListingField, string | null>>,
+): Partial<Record<VersionField, string>> {
+	const mapped: Partial<Record<VersionField, string>> = {};
+	for (const key of LISTING_KEYS) {
+		const value = text[key];
+		if (value != null) mapped[VERSION_FIELDS[key]] = value;
+	}
+	return mapped;
+}
+
+/**
+ * The text of a language as the next publish leaves it in the store: what waits
+ * in the listing is sent first, what waits in the version after it.
+ */
+export function textToPublish(
+	listing: { draft: ListingRow | null; remote: ListingRow | null },
+	version: { draft?: VersionRow; remote?: VersionRow } = {},
+): Partial<Record<ListingField, string>> {
+	const text: Partial<Record<ListingField, string>> = {};
+	for (const key of LISTING_KEYS) {
+		const field = VERSION_FIELDS[key];
+		const store = version.remote?.[field] ?? listing.remote?.[key];
+		const waiting = [
+			[version.draft, version.draft?.[field], version.remote?.[field]],
+			[listing.draft, listing.draft?.[key], listing.remote?.[key]],
+		] as const;
+		const edited = waiting.find(
+			([draft, next, live]) => draft?.isDirty && !sameText(next, live),
+		);
+		const value = edited ? edited[1] : (store ?? listing.draft?.[key]);
+		if (value != null) text[key] = value;
+	}
+	return text;
+}
+
 /** Let the fields of an unsent version draft that nobody edited follow the store. */
 export async function moveUntouchedVersionDraft(
 	before: VersionRow | undefined,
@@ -76,13 +113,9 @@ export async function moveUntouchedVersionDraft(
 export async function saveSentTextToVersions(
 	appId: string,
 	language: string,
-	sent: Record<string, string | null | undefined>,
+	sent: Partial<Record<ListingField, string | null>>,
 ): Promise<void> {
-	const text: Partial<Record<VersionField, string>> = {};
-	for (const key of LISTING_KEYS) {
-		const value = sent[key];
-		if (value != null) text[VERSION_FIELDS[key]] = value;
-	}
+	const text = toVersionText(sent);
 	if (Object.keys(text).length === 0) return;
 
 	const rows = await db
