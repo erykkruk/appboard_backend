@@ -3,10 +3,25 @@ import { APP_STORE_CATEGORIES } from "@/config/const";
 import { AIService } from "@/modules/ai/ai.service";
 import { resolveProviderForApp } from "@/modules/stores/provider-resolver";
 import { AppEventsService } from "@/modules/tracking/app-events.service";
+import {
+	ASC_NOT_ANSWERING,
+	MAX_ASC_OUTAGES,
+} from "@/providers/app-store/asc-errors";
 import { db } from "@/utils/db";
 import { apps, listingHistory, listings, stores } from "@/utils/db/schema";
-import { buildError } from "@/utils/errors";
+import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { changedText, sameText, untouchedFields } from "./draft-sync";
+import {
+	changeTexts,
+	OTHERS_SAVED,
+	PUBLISH_RUNNING,
+	publishAlone,
+	type Transaction,
+	watchPublishes,
+	whilePublishing,
+} from "./text-changes";
+import { overrideVersionDrafts, saveSentTextToVersions } from "./version-text";
 
 const log = createLogger("listings-service");
 
@@ -31,13 +46,57 @@ const LISTING_FIELDS = [
 	"whatsNew",
 ] as const;
 
+type ListingField = (typeof LISTING_FIELDS)[number];
 type ListingRow = typeof listings.$inferSelect;
+type ListingText = Partial<Record<ListingField, string>>;
 
 type DraftBatch = {
+	changedFields: ListingText;
 	draft: ListingRow;
-	changedFields: Record<string, string | undefined>;
+	/** Changed fields whose text waits since before 0.30.5. */
+	leftovers: ListingField[];
 	remote: ListingRow | undefined;
 };
+
+type PublishFailure = { error: string; language: string };
+
+type TranslationResults = Record<
+	string,
+	{ fields: string[]; model: string; replacedVersionDraft?: ListingText }
+>;
+
+type FieldTranslationResults = Record<
+	string,
+	{ model: string; replacedVersionDraft?: ListingText; value: string }
+>;
+
+/** Puts texts back that were just replaced. */
+export type UndoData = {
+	/** The fields among them that were older texts before. */
+	leftoverFields: string[];
+};
+
+/** Texts of a language that is gone from the store, from its version editor. */
+type MovedTexts = UndoData & {
+	/** They would have been sent last, so they replace what waits in the listing. */
+	isMoved: true;
+};
+
+type SavedDraft = {
+	/** Texts an undo left alone: somebody has saved another one since. */
+	changedSince?: ListingField[];
+	listing: ListingRow;
+	/** Unsent texts of the version editor that are gone now. */
+	replacedVersionDraft?: ListingText;
+};
+
+function textsOf(row: ListingRow) {
+	return Object.fromEntries(LISTING_FIELDS.map((f) => [f, row[f]]));
+}
+
+export function hasChanges({ changedFields }: DraftBatch): boolean {
+	return Object.keys(changedFields).length > 0;
+}
 
 // Mapping: DB column → AI field name (for translateLocalization)
 const DB_TO_AI_FIELD: Record<string, string> = {
@@ -243,44 +302,64 @@ export class ListingsService {
 		const app = await ListingsService.getAppWithStore(appId);
 		const provider = resolveProviderForApp(app);
 
+		// Reading Google Play opens an edit, and that ends the one of a publish.
+		const isOutdated = watchPublishes(appId);
+		if (isOutdated()) buildError("publishRunning", { info: PUBLISH_RUNNING });
 		const fetched = await provider.fetchListings(app.externalId);
+		await changeTexts(appId, async (tx) => {
+			if (isOutdated()) buildError("publishRunning", { info: PUBLISH_RUNNING });
+			const before = await tx
+				.select()
+				.from(listings)
+				.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
 
-		for (const listing of fetched) {
-			await db
-				.insert(listings)
-				.values({
-					appId,
-					fullDesc: listing.fullDesc,
-					keywords: listing.keywords,
-					language: listing.language,
-					marketingUrl: listing.marketingUrl,
-					privacyUrl: listing.privacyUrl,
-					promoText: listing.promoText,
-					shortDesc: listing.shortDesc,
-					source: "remote",
-					supportUrl: listing.supportUrl,
-					syncedAt: new Date(),
-					title: listing.title,
-					videoUrl: listing.videoUrl,
-					whatsNew: listing.whatsNew,
-				})
-				.onConflictDoUpdate({
-					set: {
+			for (const listing of fetched) {
+				const [remote] = await tx
+					.insert(listings)
+					.values({
+						appId,
 						fullDesc: listing.fullDesc,
 						keywords: listing.keywords,
+						language: listing.language,
 						marketingUrl: listing.marketingUrl,
 						privacyUrl: listing.privacyUrl,
 						promoText: listing.promoText,
 						shortDesc: listing.shortDesc,
+						source: "remote",
 						supportUrl: listing.supportUrl,
 						syncedAt: new Date(),
 						title: listing.title,
 						videoUrl: listing.videoUrl,
 						whatsNew: listing.whatsNew,
-					},
-					target: [listings.appId, listings.language, listings.source],
-				});
-		}
+					})
+					.onConflictDoUpdate({
+						set: {
+							fullDesc: listing.fullDesc,
+							keywords: listing.keywords,
+							marketingUrl: listing.marketingUrl,
+							privacyUrl: listing.privacyUrl,
+							promoText: listing.promoText,
+							shortDesc: listing.shortDesc,
+							supportUrl: listing.supportUrl,
+							syncedAt: new Date(),
+							title: listing.title,
+							videoUrl: listing.videoUrl,
+							whatsNew: listing.whatsNew,
+						},
+						target: [listings.appId, listings.language, listings.source],
+					})
+					.returning();
+				// The public page of a link import lags behind the text the user pasted
+				// into the store, so only an API read may move a draft.
+				if (app.store.connectionMode === "api") {
+					await ListingsService.moveUntouchedDraftFields(
+						tx,
+						before.find((r) => r.language === listing.language),
+						remote,
+					);
+				}
+			}
+		});
 
 		// Sync categories from store
 		try {
@@ -306,6 +385,87 @@ export class ListingsService {
 		return { synced: fetched.length };
 	}
 
+	/**
+	 * The store text of the version being prepared, as it was just sent or read:
+	 * the listing has the same. `draftBefore` is the listing draft at the start of
+	 * a publish: what was edited since then is newer than the text that was sent.
+	 */
+	static async saveStoreText(
+		tx: Transaction,
+		appId: string,
+		language: string,
+		text: ListingText,
+		draftBefore?: ListingRow | null,
+	) {
+		if (Object.keys(text).length === 0) return;
+		const { remote } = await ListingsService.readTexts(tx, appId, language);
+		const live = { ...text, syncedAt: new Date() };
+		const [after] = await tx
+			.insert(listings)
+			.values({ ...live, appId, language, source: "remote" })
+			.onConflictDoUpdate({
+				set: live,
+				target: [listings.appId, listings.language, listings.source],
+			})
+			.returning();
+		await ListingsService.moveUntouchedDraftFields(
+			tx,
+			remote,
+			after,
+			draftBefore,
+		);
+	}
+
+	/**
+	 * Let the draft fields that nobody edited follow the store. A draft without
+	 * unsent changes follows completely: it is the base of the next edit.
+	 */
+	private static async moveUntouchedDraftFields(
+		tx: Transaction,
+		before: ListingRow | undefined,
+		after: ListingRow,
+		draftBefore?: ListingRow | null,
+	) {
+		const { draft } = await ListingsService.readTexts(
+			tx,
+			after.appId,
+			after.language,
+		);
+		if (!draft) return;
+
+		// A draft can be older than the first sync: what it leaves empty was never
+		// compared with the store.
+		const base = draft.isDirty ? (before ?? {}) : draft;
+		const fields = LISTING_FIELDS.filter(
+			(f) => !draftBefore?.isDirty || sameText(draft[f], draftBefore[f]),
+		);
+		const moved = untouchedFields(fields, draft, base, after);
+		const text = { ...draft, ...moved };
+		const isDirty =
+			draft.isDirty && LISTING_FIELDS.some((f) => !sameText(text[f], after[f]));
+		if (Object.keys(moved).length > 0 || isDirty !== draft.isDirty) {
+			await tx
+				.update(listings)
+				.set({ ...moved, isDirty })
+				.where(eq(listings.id, draft.id));
+		}
+	}
+
+	private static async readTexts(
+		tx: Transaction,
+		appId: string,
+		language: string,
+	): Promise<{ draft?: ListingRow; remote?: ListingRow }> {
+		const rows = await tx
+			.select()
+			.from(listings)
+			.where(and(eq(listings.appId, appId), eq(listings.language, language)));
+		return {
+			draft: rows.find((row) => row.source === "draft"),
+			remote: rows.find((row) => row.source === "remote"),
+		};
+	}
+
 	static async getAll(appId: string) {
 		return db.select().from(listings).where(eq(listings.appId, appId));
 	}
@@ -329,75 +489,116 @@ export class ListingsService {
 		appId: string,
 		language: string,
 		data: UpdateDraftData,
+		undo?: UndoData,
 	) {
-		const existing = await db
-			.select()
-			.from(listings)
-			.where(
-				and(
-					eq(listings.appId, appId),
-					eq(listings.language, language),
-					eq(listings.source, "draft"),
-				),
-			)
-			.limit(1);
+		const { store } = await ListingsService.getAppWithStore(appId);
+		return changeTexts(appId, (tx) =>
+			ListingsService.saveDraft(tx, { appId, language, store }, data, undo),
+		);
+	}
 
-		if (existing.length > 0) {
-			await db
-				.update(listings)
-				.set({ ...data, isDirty: true })
-				.where(eq(listings.id, existing[0].id));
-			return db
-				.select()
-				.from(listings)
-				.where(eq(listings.id, existing[0].id))
-				.then((r) => r[0]);
+	static async saveDraft(
+		tx: Transaction,
+		{
+			appId,
+			language,
+			store,
+		}: {
+			appId: string;
+			language: string;
+			store: { connectionMode: string };
+		},
+		edit: UpdateDraftData,
+		undo?: MovedTexts | UndoData,
+	): Promise<SavedDraft> {
+		const data = { ...edit };
+		const { draft, remote } = await ListingsService.readTexts(
+			tx,
+			appId,
+			language,
+		);
+		const before = draft?.isDirty ? draft : remote;
+		const others = LISTING_FIELDS.filter(
+			(f) =>
+				undo &&
+				data[f] !== undefined &&
+				!sameText(before?.[f], remote?.[f]) &&
+				!sameText(before?.[f], data[f]),
+		);
+		const isMoved = undo !== undefined && "isMoved" in undo;
+		const changedSince = isMoved ? [] : others;
+		for (const field of changedSince) delete data[field];
+		if (isMoved && others.length > 0) {
+			log.warn(
+				{
+					appId,
+					language,
+					replaced: Object.fromEntries(others.map((f) => [f, before?.[f]])),
+				},
+				"Replaced other unsent texts of a language the store no longer has",
+			);
 		}
+		const edited = LISTING_FIELDS.filter(
+			(f) => data[f] !== undefined && !sameText(data[f], before?.[f]),
+		);
+		const olderAgain = LISTING_FIELDS.filter(
+			(f) => data[f] !== undefined && undo?.leftoverFields.includes(f),
+		);
+		const replacedVersionDraft = await overrideVersionDrafts(
+			tx,
+			appId,
+			language,
+			Object.fromEntries(
+				edited.filter((f) => !olderAgain.includes(f)).map((f) => [f, data[f]]),
+			),
+			{ before, isUndo: undo !== undefined, store: remote },
+		);
 
-		// Create draft from remote if it exists
-		const remote = await db
-			.select()
-			.from(listings)
-			.where(
-				and(
-					eq(listings.appId, appId),
-					eq(listings.language, language),
-					eq(listings.source, "remote"),
-				),
-			)
-			.limit(1);
+		// An older text that is edited is a new one. So is every text of a language
+		// the store does not have: there is no newer text to protect.
+		const stillOlder =
+			draft?.isDirty && (remote || edited.length === 0)
+				? LISTING_FIELDS.filter(
+						(f) => draft.leftoverFields.includes(f) && !edited.includes(f),
+					)
+				: [];
+		const next = {
+			...data,
+			isDirty: true,
+			leftoverFields: [...new Set([...stillOlder, ...olderAgain])],
+		};
+		// A draft without unsent edits is as old as the publish that sent it, so
+		// the edit starts from the text the store has now. The public page of a
+		// link import lags behind what the user pasted: keep the draft.
+		const isApi = store.connectionMode === "api";
+		const base =
+			remote && (!draft || (!draft.isDirty && isApi)) ? textsOf(remote) : {};
+		const [listing] = draft
+			? await tx
+					.update(listings)
+					.set({ ...base, ...next })
+					.where(eq(listings.id, draft.id))
+					.returning()
+			: await tx
+					.insert(listings)
+					.values({
+						...base,
+						doNotTranslateFields: remote?.doNotTranslateFields,
+						translationInstructions: remote?.translationInstructions,
+						...next,
+						appId,
+						language,
+						source: "draft",
+					})
+					.returning();
 
-		const baseData =
-			remote.length > 0
-				? {
-						doNotTranslateFields: remote[0].doNotTranslateFields,
-						fullDesc: remote[0].fullDesc,
-						keywords: remote[0].keywords,
-						marketingUrl: remote[0].marketingUrl,
-						privacyUrl: remote[0].privacyUrl,
-						promoText: remote[0].promoText,
-						shortDesc: remote[0].shortDesc,
-						supportUrl: remote[0].supportUrl,
-						title: remote[0].title,
-						translationInstructions: remote[0].translationInstructions,
-						videoUrl: remote[0].videoUrl,
-						whatsNew: remote[0].whatsNew,
-					}
-				: {};
-
-		const [draft] = await db
-			.insert(listings)
-			.values({
-				...baseData,
-				...data,
-				appId,
-				isDirty: true,
-				language,
-				source: "draft",
-			})
-			.returning();
-
-		return draft;
+		return {
+			listing,
+			...(changedSince.length > 0 ? { changedSince } : {}),
+			...(Object.keys(replacedVersionDraft).length > 0
+				? { replacedVersionDraft }
+				: {}),
+		};
 	}
 
 	static async getDraftDiffs(appId: string) {
@@ -457,84 +658,107 @@ export class ListingsService {
 		return diffs;
 	}
 
-	/** Every dirty draft next to the remote row it will replace. */
-	private static async collectDirtyDrafts(
+	/**
+	 * Every dirty draft next to the remote row it will replace. `skipLeftovers`
+	 * leaves out the texts that wait since before 0.30.5. A language the store
+	 * does not have goes there as a whole, so one such text holds all of it back.
+	 */
+	static async pendingDrafts(
 		appId: string,
+		{ skipLeftovers = false }: { skipLeftovers?: boolean } = {},
 	): Promise<DraftBatch[]> {
-		const dirtyDrafts = await db
-			.select()
-			.from(listings)
-			.where(
-				and(
-					eq(listings.appId, appId),
-					eq(listings.isDirty, true),
-					eq(listings.source, "draft"),
-				),
-			);
-
-		const batchUpdates: DraftBatch[] = [];
-
-		for (const draft of dirtyDrafts) {
-			const [remote] = await db
-				.select()
-				.from(listings)
-				.where(
-					and(
-						eq(listings.appId, appId),
-						eq(listings.language, draft.language),
-						eq(listings.source, "remote"),
+		const rows = await ListingsService.getAll(appId);
+		return rows
+			.filter((row) => row.source === "draft" && row.isDirty)
+			.map((draft): DraftBatch => {
+				const remote = rows.find(
+					(row) => row.source === "remote" && row.language === draft.language,
+				);
+				// Without a store text everything the draft has is sent, so the store
+				// gets the complete listing (Google Play requires a title etc.).
+				const changed = LISTING_FIELDS.filter(
+					(f) =>
+						draft[f] !== null && !(remote && sameText(draft[f], remote[f])),
+				);
+				const leftovers = changed.filter((f) =>
+					draft.leftoverFields.includes(f),
+				);
+				const isLeftOut = (f: ListingField) =>
+					skipLeftovers &&
+					(remote ? leftovers.includes(f) : leftovers.length > 0);
+				return {
+					changedFields: Object.fromEntries(
+						changed.filter((f) => !isLeftOut(f)).map((f) => [f, draft[f]]),
 					),
-				)
-				.limit(1);
-
-			const changedFields: Record<string, string | undefined> = {};
-			if (remote) {
-				// Existing remote: send only changed fields
-				for (const field of LISTING_FIELDS) {
-					const draftVal = draft[field] ?? null;
-					const remoteVal = remote[field] ?? null;
-					if (draftVal !== remoteVal && draftVal !== null) {
-						changedFields[field] = draftVal;
-					}
-				}
-			} else {
-				// No remote listing yet: send ALL non-null fields from draft
-				// so the store gets the complete listing (GP requires title etc.)
-				for (const field of LISTING_FIELDS) {
-					const draftVal = draft[field] ?? null;
-					if (draftVal !== null) {
-						changedFields[field] = draftVal;
-					}
-				}
-			}
-
-			batchUpdates.push({ changedFields, draft, remote });
-		}
-
-		return batchUpdates;
+					draft,
+					leftovers,
+					remote,
+				};
+			})
+			.filter(
+				(batch) =>
+					!skipLeftovers || batch.leftovers.length === 0 || hasChanges(batch),
+			);
 	}
 
+	/** Publish every dirty draft; an answer without an error means all of them. */
 	static async publish(appId: string) {
+		const { failures, published } = await publishAlone(appId, () =>
+			ListingsService.publishDrafts(appId),
+		);
+		if (failures.length > 0) {
+			buildError("storeApiError", {
+				info: failures.map((f) => `${f.language}: ${f.error}`).join("; "),
+			});
+		}
+		return { published };
+	}
+
+	/** Languages with a changed text that waits since before 0.30.5. */
+	static async getLeftoverLanguages(appId: string): Promise<string[]> {
+		const drafts = await ListingsService.pendingDrafts(appId);
+		return drafts
+			.filter(({ leftovers }) => leftovers.length > 0)
+			.map(({ draft }) => draft.language);
+	}
+
+	/**
+	 * Publish these drafts, or every dirty one, and say which languages the store
+	 * refused.
+	 */
+	static async publishDrafts(
+		appId: string,
+		drafts?: DraftBatch[],
+	): Promise<{ failures: PublishFailure[]; published: number }> {
+		return whilePublishing(appId, async () =>
+			ListingsService.sendDrafts(
+				appId,
+				drafts ?? (await ListingsService.pendingDrafts(appId)),
+			),
+		);
+	}
+
+	private static async sendDrafts(
+		appId: string,
+		batchUpdates: DraftBatch[],
+	): Promise<{ failures: PublishFailure[]; published: number }> {
 		const app = await ListingsService.getAppWithStore(appId);
 		const provider = resolveProviderForApp(app);
 
-		const batchUpdates = await ListingsService.collectDirtyDrafts(appId);
 		if (batchUpdates.length === 0) {
-			return { published: 0 };
+			return { failures: [], published: 0 };
 		}
+		const failures: PublishFailure[] = [];
+		const partlySaved: string[] = [];
+
+		const changes = batchUpdates.filter(hasChanges);
 
 		// GP: use single edit+commit for all languages
-		const hasChanges = batchUpdates.some(
-			(u) => Object.keys(u.changedFields).length > 0,
-		);
-
-		if (hasChanges && provider.batchPublishListings) {
-			const updates = batchUpdates
-				.filter((u) => Object.keys(u.changedFields).length > 0)
-				.map((u) => ({
-					data: u.changedFields,
-					language: u.draft.language,
-				}));
+		if (changes.length > 0 && provider.batchPublishListings) {
+			const updates = changes.map((u) => ({
+				data: u.changedFields,
+				language: u.draft.language,
+			}));
 			try {
 				await provider.batchPublishListings(app.externalId, updates);
 				// Successful publish — ensure app is not marked as draft
@@ -548,21 +772,59 @@ export class ListingsService {
 				await ListingsService.detectDraftApp(err, appId);
 				throw err;
 			}
-		} else if (hasChanges) {
+		} else if (changes.length > 0) {
 			// App Store / fallback: update per-language then publish
-			for (const { changedFields, draft } of batchUpdates) {
-				if (Object.keys(changedFields).length > 0) {
+			let outages = 0;
+			for (const batch of changes) {
+				const { changedFields, draft } = batch;
+				if (outages >= MAX_ASC_OUTAGES) {
+					failures.push({
+						error: ASC_NOT_ANSWERING,
+						language: draft.language,
+					});
+					continue;
+				}
+				try {
 					await provider.updateListing(
 						app.externalId,
 						draft.language,
 						changedFields,
 					);
+					outages = 0;
+				} catch (err) {
+					// App Store Connect saves each language on its own. The other
+					// stores get one submission for all of them, so stop there.
+					if (app.store.type !== "app_store") throw err;
+					const { saved, unavailable } = errorData(err);
+					outages = unavailable ? outages + 1 : 0;
+					const savedFields = LISTING_FIELDS.filter(
+						(f) => Array.isArray(saved) && saved.includes(f),
+					);
+					failures.push({
+						error:
+							savedFields.length > 0
+								? `${errorMessage(err)} ${OTHERS_SAVED}`
+								: errorMessage(err),
+						language: draft.language,
+					});
+					if (savedFields.length > 0) partlySaved.push(draft.language);
+					await ListingsService.recordSavedFields(appId, batch, savedFields);
 				}
 			}
 			await provider.publishListings(app.externalId);
 		}
 
-		return ListingsService.commitPublished(appId, batchUpdates);
+		const refused = new Set(failures.map((f) => f.language));
+		const accepted = batchUpdates.filter((u) => !refused.has(u.draft.language));
+		if (accepted.length === 0 && partlySaved.length === 0)
+			return { failures, published: 0 };
+
+		const { published } = await ListingsService.commitPublished(
+			appId,
+			accepted,
+			{ partlySaved },
+		);
+		return { failures, published };
 	}
 
 	/**
@@ -580,7 +842,7 @@ export class ListingsService {
 			});
 		}
 
-		const batchUpdates = await ListingsService.collectDirtyDrafts(appId);
+		const batchUpdates = await ListingsService.pendingDrafts(appId);
 		if (batchUpdates.length === 0) {
 			return { published: 0 };
 		}
@@ -590,81 +852,117 @@ export class ListingsService {
 		});
 	}
 
+	private static async recordHistory(
+		tx: Transaction,
+		{ draft, remote }: DraftBatch,
+		fields: readonly ListingField[],
+	) {
+		const { appId, language } = draft;
+		// Somebody may have thrown out the draft of a new language while it was on
+		// its way: the store has the text all the same.
+		const now = await ListingsService.readTexts(tx, appId, language);
+		for (const field of fields) {
+			// Null stays null: the text is not known, e.g. the keywords of an app
+			// imported by link. A text the store does not have is read as "".
+			const oldVal = remote?.[field] ?? null;
+			const newVal = draft[field] ?? null;
+			if (!sameText(oldVal, newVal)) {
+				await tx.insert(listingHistory).values({
+					appId,
+					field,
+					language,
+					listingId: now.draft?.id === draft.id ? draft.id : null,
+					newValue: newVal,
+					oldValue: oldVal,
+					publishedAt: new Date(),
+				});
+			}
+		}
+	}
+
+	/**
+	 * What the store took, also of a language it refused in part. Without it our
+	 * copy of the store would be behind, and taking such a change back would look
+	 * like nothing to send. The draft waits on while the store lacks a text of it:
+	 * one that was refused, left out or edited since the publish started.
+	 */
+	private static async recordSavedFields(
+		appId: string,
+		batch: DraftBatch,
+		fields: ListingField[],
+	) {
+		const { draft } = batch;
+		const { language } = draft;
+		await changeTexts(appId, async (tx) => {
+			await ListingsService.recordHistory(tx, batch, fields);
+			if (fields.length > 0) {
+				const saved = Object.fromEntries(fields.map((f) => [f, draft[f]]));
+				const live = { ...saved, syncedAt: new Date() };
+				await tx
+					.insert(listings)
+					.values({ ...live, appId, language, source: "remote" })
+					.onConflictDoUpdate({
+						set: live,
+						target: [listings.appId, listings.language, listings.source],
+					});
+				await saveSentTextToVersions(tx, appId, language, saved);
+			}
+
+			const now = await ListingsService.readTexts(tx, appId, language);
+			if (!now.draft) return;
+			const waiting = changedText(LISTING_FIELDS, now.draft, now.remote);
+			await tx
+				.update(listings)
+				.set({
+					isDirty: Object.keys(waiting).length > 0,
+					leftoverFields: now.draft.leftoverFields.filter((f) => f in waiting),
+				})
+				.where(eq(listings.id, now.draft.id));
+		});
+	}
+
 	/** History rows, the chart marker, remote rows brought up to date, drafts clean. */
 	private static async commitPublished(
 		appId: string,
 		batchUpdates: DraftBatch[],
-		options: { manual?: boolean } = {},
+		options: { manual?: boolean; partlySaved?: string[] } = {},
 	) {
 		// One event for the whole publish. Field-level detail already lands in
-		// listing_history; this is the marker that says "a release happened".
-		const languages = batchUpdates.map((b) => b.draft.language);
-		await AppEventsService.record(
-			appId,
-			"listing_published",
-			options.manual
-				? `Listing updated in the store by hand (${languages.join(", ")})`
-				: `Listing published (${languages.join(", ")})`,
-			{ languages, manual: options.manual === true },
-		);
+		// listing_history; this is the marker that says "a release happened", so
+		// a draft that was edited back to the store text does not get one, and a
+		// language the store took in part does.
+		const languages = [
+			...batchUpdates.filter(hasChanges).map((b) => b.draft.language),
+			...(options.partlySaved ?? []),
+		];
+		if (languages.length > 0) {
+			await AppEventsService.record(
+				appId,
+				"listing_published",
+				options.manual
+					? `Listing updated in the store by hand (${languages.join(", ")})`
+					: `Listing published (${languages.join(", ")})`,
+				{ languages, manual: options.manual === true },
+			);
+		}
 
-		// Record history + update remote + mark clean
-		for (const { draft, remote } of batchUpdates) {
-			for (const field of LISTING_FIELDS) {
-				const oldVal = remote?.[field] ?? null;
-				const newVal = draft[field] ?? null;
-				if (oldVal !== newVal) {
-					await db.insert(listingHistory).values({
-						appId,
-						field,
-						language: draft.language,
-						listingId: draft.id,
-						newValue: newVal,
-						oldValue: oldVal,
-						publishedAt: new Date(),
-					});
-				}
-			}
-
-			const live = {
-				fullDesc: draft.fullDesc,
-				keywords: draft.keywords,
-				marketingUrl: draft.marketingUrl,
-				privacyUrl: draft.privacyUrl,
-				promoText: draft.promoText,
-				shortDesc: draft.shortDesc,
-				supportUrl: draft.supportUrl,
-				syncedAt: new Date(),
-				title: draft.title,
-				videoUrl: draft.videoUrl,
-				whatsNew: draft.whatsNew,
-			};
-			if (remote) {
-				await db.update(listings).set(live).where(eq(listings.id, remote.id));
-			} else if (options.manual) {
-				// No store sync will ever create the remote row for an app we
-				// cannot read back, so what the user pasted becomes the baseline
-				// the next diff is measured against.
-				await db.insert(listings).values({
-					...live,
-					appId,
-					isDirty: false,
-					language: draft.language,
-					source: "remote",
-				});
-			}
-
-			await db
-				.update(listings)
-				.set({ isDirty: false })
-				.where(eq(listings.id, draft.id));
+		for (const batch of batchUpdates) {
+			// By hand the whole text went into the store, through the API only what
+			// the draft changes.
+			await ListingsService.recordSavedFields(
+				appId,
+				batch,
+				LISTING_FIELDS.filter(
+					(field) => options.manual || field in batch.changedFields,
+				),
+			);
 		}
 
 		log.info(
 			{ appId, count: batchUpdates.length, manual: options.manual === true },
 			"Listings published",
 		);
-		return { published: batchUpdates.length };
+		return { published: batchUpdates.filter(hasChanges).length };
 	}
 
 	static generateTemplate(format: "csv" | "json"): string {
@@ -722,7 +1020,12 @@ export class ListingsService {
 	static async importListings(
 		appId: string,
 		file: File,
-	): Promise<{ imported: number; errors: string[] }> {
+	): Promise<{
+		errors: string[];
+		imported: number;
+		/** Texts of the version editor that a row has replaced, by language. */
+		replacedVersionDrafts?: Record<string, ListingText>;
+	}> {
 		const content = await file.text();
 		const isJson =
 			file.type === "application/json" || file.name?.endsWith(".json");
@@ -732,6 +1035,7 @@ export class ListingsService {
 			: parseCsv(content);
 
 		let imported = 0;
+		const replacedVersionDrafts: Record<string, ListingText> = {};
 		for (const row of rows) {
 			const data: Record<string, string | undefined> = {};
 			for (const field of LISTING_FIELDS) {
@@ -740,19 +1044,14 @@ export class ListingsService {
 				}
 			}
 
-			await db
-				.insert(listings)
-				.values({
-					...data,
-					appId,
-					isDirty: true,
-					language: row.language,
-					source: "draft",
-				})
-				.onConflictDoUpdate({
-					set: { ...data, isDirty: true },
-					target: [listings.appId, listings.language, listings.source],
-				});
+			// A file may carry only some columns: the rest stays as in the store.
+			const { replacedVersionDraft } = await ListingsService.updateDraft(
+				appId,
+				row.language,
+				data,
+			);
+			if (replacedVersionDraft)
+				replacedVersionDrafts[row.language] = replacedVersionDraft;
 
 			imported++;
 		}
@@ -761,7 +1060,13 @@ export class ListingsService {
 			{ appId, errorCount: errors.length, imported },
 			"Listings imported",
 		);
-		return { errors, imported };
+		return {
+			errors,
+			imported,
+			...(Object.keys(replacedVersionDrafts).length > 0
+				? { replacedVersionDrafts }
+				: {}),
+		};
 	}
 
 	static async getCategories(appId: string) {
@@ -832,7 +1137,7 @@ export class ListingsService {
 		sourceLanguage: string,
 	): Promise<{
 		translated: number;
-		results: Record<string, { model: string; fields: string[] }>;
+		results: TranslationResults;
 	}> {
 		const app = await ListingsService.getAppWithStore(appId);
 
@@ -857,7 +1162,7 @@ export class ListingsService {
 			return { results: {}, translated: 0 };
 		}
 
-		const results: Record<string, { model: string; fields: string[] }> = {};
+		const results: TranslationResults = {};
 
 		for (const targetLang of targetLanguages) {
 			// Per-target localization settings: which fields must not be translated
@@ -914,11 +1219,17 @@ export class ListingsService {
 			}
 
 			if (Object.keys(dbData).length > 0) {
-				await ListingsService.updateDraft(appId, targetLang, dbData);
+				const { replacedVersionDraft } = await ListingsService.updateDraft(
+					appId,
+					targetLang,
+					dbData,
+				);
 				results[targetLang] ??= {
 					fields: Object.keys(dbData).map((f) => DB_TO_AI_FIELD[f] ?? f),
 					model: "",
 				};
+				if (replacedVersionDraft)
+					results[targetLang].replacedVersionDraft = replacedVersionDraft;
 			}
 		}
 
@@ -937,7 +1248,7 @@ export class ListingsService {
 		field: string,
 	): Promise<{
 		translated: number;
-		results: Record<string, { model: string; value: string }>;
+		results: FieldTranslationResults;
 	}> {
 		const app = await ListingsService.getAppWithStore(appId);
 
@@ -971,7 +1282,7 @@ export class ListingsService {
 			return { results: {}, translated: 0 };
 		}
 
-		const results: Record<string, { model: string; value: string }> = {};
+		const results: FieldTranslationResults = {};
 
 		for (const targetLang of targetLanguages) {
 			const { model, translations } = await AIService.translateLocalization(
@@ -987,10 +1298,16 @@ export class ListingsService {
 			const translatedValue = translations[aiField];
 			if (translatedValue) {
 				const saveField = AI_TO_DB_FIELD[aiField] ?? aiField;
-				await ListingsService.updateDraft(appId, targetLang, {
-					[saveField]: translatedValue,
-				});
-				results[targetLang] = { model, value: translatedValue };
+				const { replacedVersionDraft } = await ListingsService.updateDraft(
+					appId,
+					targetLang,
+					{ [saveField]: translatedValue },
+				);
+				results[targetLang] = {
+					model,
+					value: translatedValue,
+					...(replacedVersionDraft ? { replacedVersionDraft } : {}),
+				};
 			}
 		}
 
@@ -1053,7 +1370,16 @@ export class ListingsService {
 
 		const draft = result.find((l) => l.source === "draft");
 		const remote = result.find((l) => l.source === "remote");
-		const sourceListing = draft ?? remote;
+		// A push holds the older texts back, so the store keeps its own.
+		const sourceListing =
+			draft && remote
+				? {
+						...draft,
+						...Object.fromEntries(
+							draft.leftoverFields.map((f) => [f, remote[f as ListingField]]),
+						),
+					}
+				: (draft ?? remote);
 
 		if (!sourceListing) {
 			buildError("notFound", {
@@ -1094,7 +1420,7 @@ export class ListingsService {
 		return [...languages];
 	}
 
-	private static async getAppWithStore(appId: string) {
+	static async getAppWithStore(appId: string) {
 		const result = await db
 			.select({ app: apps, store: stores })
 			.from(apps)

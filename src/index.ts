@@ -61,6 +61,9 @@ const log = createLogger("app");
 
 const port = Number(config.PORT) || 6680;
 
+/** Before 1.4 many database queries at once can stop the whole server. */
+const SAFE_BUN_VERSION = ">=1.4.0";
+
 const app = new Elysia()
 	.use(
 		cors({
@@ -133,6 +136,12 @@ startScheduler();
 startRatingsScheduler();
 
 log.info(`AppBoard backend running on http://localhost:${port}`);
+if (!Bun.semver.satisfies(Bun.version, SAFE_BUN_VERSION)) {
+	log.warn(
+		{ needed: SAFE_BUN_VERSION, running: Bun.version },
+		"This Bun version can stop answering under parallel load: run `bun upgrade`",
+	);
+}
 
 async function shutdown() {
 	log.info("Shutting down...");

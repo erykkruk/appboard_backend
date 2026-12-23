@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { and, eq } from "drizzle-orm";
 import { Elysia } from "elysia";
+import sharp from "sharp";
 import { AssetsService } from "@/modules/assets/assets.service";
 import { listingsController } from "@/modules/listings";
 import { publishingController } from "@/modules/publishing";
@@ -120,6 +121,58 @@ describe("publishAll per-item report", () => {
 			}),
 		);
 		expect(res.status).toBe(404);
+	});
+});
+
+describe("splitUpload on Google Play", () => {
+	let storeId: string;
+
+	afterAll(async () => {
+		if (storeId) await cleanupStores([storeId]);
+	});
+
+	it("places the parts where they were asked for in a filled set", async () => {
+		const store = await seedTestStore(getTestWorkspaceId());
+		storeId = store.id;
+		const { id: appId } = await seedTestApp(store.id);
+		const set = {
+			appId,
+			assetType: "screenshot",
+			deviceType: "phone",
+			language: "en-US",
+		};
+		await db.insert(assets).values([
+			{ ...set, externalId: "first", fileName: "first.png", sortOrder: 0 },
+			{ ...set, externalId: "last", fileName: "last.png", sortOrder: 1 },
+		]);
+		const image = await sharp({
+			create: { background: "#888", channels: 3, height: 640, width: 1280 },
+		})
+			.png()
+			.toBuffer();
+
+		const { uploaded } = await PublishingService.splitUpload(
+			appId,
+			"default",
+			"en-US",
+			set.deviceType,
+			new File([new Uint8Array(image)], "wide.png"),
+			2,
+			1,
+		);
+
+		const rows = await db
+			.select({ name: assets.fileName })
+			.from(assets)
+			.where(eq(assets.appId, appId))
+			.orderBy(assets.sortOrder);
+		expect(uploaded).toBe(2);
+		expect(rows.map((row) => row.name)).toEqual([
+			"first.png",
+			"wide_part1.png",
+			"wide_part2.png",
+			"last.png",
+		]);
 	});
 });
 

@@ -579,9 +579,9 @@ export class BulkCopyService {
 			const patch: Record<string, string> = {};
 			for (const field of LISTING_COPY_FIELDS) {
 				const after = sourceRow[field];
-				// A null source field carries nothing to copy; clearing the target
+				// An empty source field carries nothing to copy; clearing the target
 				// would silently destroy text the user wrote there.
-				if (after === null) continue;
+				if (!after) continue;
 				const before = targetRow?.[field] ?? null;
 				if (before === after) continue;
 				patch[field] = after;

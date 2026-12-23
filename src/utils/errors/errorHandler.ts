@@ -1,6 +1,7 @@
 import Elysia, { ValidationError } from "elysia";
 import config from "@/config";
 import { ErrorLogService } from "@/modules/system/error-log.service";
+import { errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 
 const log = createLogger("errorHandler");
@@ -43,24 +44,9 @@ function describeValidationError(error: ValidationError): string {
 	return `${part}${path ? ` at ${path}` : ""}: ${issue.message}`;
 }
 
-/**
- * Pull a human-readable message out of whatever was thrown. buildError() throws
- * an Elysia status object whose message lives in `.response.data.info`; native
- * errors use `.message`; everything else falls back to its type and key names.
- */
 function extractErrorMessage(error: unknown): string {
 	if (error instanceof ValidationError) return describeValidationError(error);
-	if (error instanceof Error && error.message) return error.message;
-	const err = error as Record<string, unknown> | null;
-	const response = err?.response as
-		| { code?: string; data?: { info?: string } }
-		| undefined;
-	if (response?.data?.info) return response.data.info;
-	if (response?.code) return response.code;
-	if (typeof err?.message === "string") return err.message;
-	// Names only: the values of an unknown object can be anything.
-	const keys = Object.keys(Object(error)).slice(0, 20).join(", ");
-	return `Unknown ${typeof error}${keys ? ` with ${keys}` : ""}`;
+	return errorMessage(error);
 }
 
 export const errorHandler = new Elysia({ name: "errorHandler" }).onError(

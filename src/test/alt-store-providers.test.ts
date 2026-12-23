@@ -220,6 +220,17 @@ describe("Huawei AppGallery provider", () => {
 			title: "Demo",
 			whatsNew: "Bug fixes",
 		});
+
+		stubFetch([
+			{
+				json: { languages: [{ lang: "en-US" }], ret: { code: 0 } },
+				match: "/app-info",
+			},
+		]);
+		const [empty] = await new HuaweiAppGalleryProvider(
+			credentials,
+		).fetchListings("APP1");
+		expect(empty.whatsNew).toBe("");
 	});
 
 	it("writes listing text to the five fields AGC accepts", async () => {
@@ -389,6 +400,25 @@ describe("Samsung Galaxy Store provider", () => {
 		]);
 	});
 
+	it("reads a missing What's New as empty", async () => {
+		const info = { appTitle: "Demo", defaultLanguageCode: "ENG" };
+		for (const addLanguage of [
+			undefined,
+			[{ appTitle: "Demo", languagecode: "ENG" }],
+		]) {
+			stubFetch([
+				{ json: { accessToken: "acc-1" }, match: "/auth/accessToken" },
+				{ json: [{ ...info, addLanguage }], match: "/seller/contentInfo" },
+			]);
+
+			const [listing] = await new SamsungGalaxyProvider(
+				credentials,
+			).fetchListings("000001234567");
+
+			expect(listing.whatsNew).toBe("");
+		}
+	});
+
 	it("raises a typed error for reviews, which Galaxy Store has no API for", async () => {
 		const thrown = await captureThrow(() =>
 			new SamsungGalaxyProvider(credentials).fetchReviews("000001234567"),
@@ -421,6 +451,26 @@ describe("Amazon Appstore provider", () => {
 		const tokenCall = calls.find((call) => call.url.includes("/auth/o2/token"));
 		expect(tokenCall?.body).toContain("scope=appstore%3A%3Aapps%3Areadwrite");
 		expect(tokenCall?.body).toContain("grant_type=client_credentials");
+	});
+
+	it("reads texts the store does not have as empty", async () => {
+		stubFetch([
+			{
+				json: { access_token: "Atc|tok", expires_in: 3600 },
+				match: "/auth/o2/token",
+			},
+			{
+				json: { listings: { "en-US": { language: "en-US", title: "Demo" } } },
+				match: "/edits/edit-1/listings",
+			},
+			{ json: { id: "edit-1" }, match: "/edits" },
+		]);
+
+		const [listing] = await new AmazonAppstoreProvider(
+			credentials,
+		).fetchListings("com.example.app");
+
+		expect(listing).toMatchObject({ keywords: "", whatsNew: "" });
 	});
 
 	it("echoes the ETag back as If-Match when updating a listing", async () => {

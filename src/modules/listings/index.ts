@@ -1,6 +1,8 @@
 import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
+import { PublishingService } from "@/modules/publishing/publishing.service";
+import { keepConnection } from "@/utils/long-request";
 import {
 	exportQuery,
 	listingLanguageParams,
@@ -83,6 +85,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/diffs",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			const diffs = await ListingsService.getDraftDiffs(params.appId);
 			return { diffs };
 		},
@@ -99,6 +102,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			const result = await ListingsService.getAll(params.appId);
 			return { listings: result };
 		},
@@ -114,6 +118,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/:language",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			return ListingsService.getByLanguage(params.appId, params.language);
 		},
 		{
@@ -128,17 +133,19 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/:language",
 		async ({ body, params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			const draft = await ListingsService.updateDraft(
+			const { undo, ...texts } = body;
+			return ListingsService.updateDraft(
 				params.appId,
 				params.language,
-				body,
+				texts,
+				undo,
 			);
-			return { listing: draft };
 		},
 		{
 			body: updateListingBody,
 			detail: {
-				description: "Auto-save listing draft to local DB",
+				description:
+					"Auto-save listing draft to local DB. `replacedVersionDraft` holds unsent texts of the version editor that the edit replaced, `changedSince` the fields an undo left alone because somebody has saved another text since",
 				tags: ["Listings"],
 			},
 			params: listingLanguageParams,
@@ -146,9 +153,11 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/listings/publish",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return ListingsService.publish(params.appId);
+			return keepConnection({ request, server }, () =>
+				ListingsService.publish(params.appId),
+			);
 		},
 		{
 			detail: {

@@ -183,6 +183,7 @@ describe("Listings diffs", () => {
 
 	it("returns all non-null draft fields with oldValue null when no remote exists", async () => {
 		await resetListings(appIdA);
+		await insertRemote(appIdA, "en-US", { title: "English" });
 		await insertDraft(appIdA, "de-DE", {
 			shortDesc: "Neue Kurzbeschreibung",
 			title: "Neuer Titel",

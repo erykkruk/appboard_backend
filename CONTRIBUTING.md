@@ -19,7 +19,7 @@ behavior to conduct@appboard.dev.
 
 ## Prerequisites
 
-- [Bun](https://bun.sh/) `>= 1.3`
+- [Bun](https://bun.sh/) `>= 1.4`
 - [PostgreSQL](https://www.postgresql.org/) `>= 18` (or use the bundled `docker-compose.yml` via `bun run db:up`)
 - Docker (optional, for the bundled PostgreSQL container)
 

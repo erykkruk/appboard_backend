@@ -84,7 +84,7 @@ export class SamsungGalaxyProvider extends AlternativeStoreProvider {
 					language: info.defaultLanguageCode,
 					shortDesc: info.shortDescription ?? "",
 					title: info.appTitle ?? "",
-					whatsNew: info.newFeature,
+					whatsNew: info.newFeature ?? "",
 				},
 			];
 		}
@@ -94,7 +94,7 @@ export class SamsungGalaxyProvider extends AlternativeStoreProvider {
 			language: entry.languagecode,
 			shortDesc: "",
 			title: entry.appTitle ?? "",
-			whatsNew: entry.newFeature,
+			whatsNew: entry.newFeature ?? "",
 		}));
 	}
 

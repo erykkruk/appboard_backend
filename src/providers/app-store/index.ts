@@ -30,7 +30,9 @@ import type {
 	SubscriptionUpdateData,
 	VersionData,
 } from "@/providers/store-provider";
+import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import { extractAscError, isAscOutage } from "./asc-errors";
 import { uploadAndCommitAsset } from "./asc-upload";
 import { createAppStoreClient } from "./client";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
@@ -422,12 +424,33 @@ export const EDITABLE_VERSION_STATES = [
 	"INVALID_BINARY",
 ];
 
+/** Listing fields that App Store Connect keeps in the app info... */
+const APP_INFO_FIELDS = ["title", "shortDesc", "privacyUrl"] as const;
+/** ...and in the version. The two are saved by separate requests. */
+const VERSION_FIELDS = [
+	"fullDesc",
+	"keywords",
+	"whatsNew",
+	"promoText",
+	"marketingUrl",
+	"supportUrl",
+] as const;
+
+function definedFields(
+	data: ListingUpdateData,
+	fields: readonly (keyof ListingUpdateData)[],
+): (keyof ListingUpdateData)[] {
+	return fields.filter((field) => data[field] !== undefined);
+}
+
 /**
- * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`.
- * Apple still returns both, so prefer the new field and fall back to the old.
+ * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`
+ * on a version and `state` on an app info. Apple still returns both, so prefer
+ * the new field and fall back to the old.
  */
 export function versionState(version: ApiResource): string | undefined {
 	return (version.attributes.appVersionState ??
+		version.attributes.state ??
 		version.attributes.appStoreState) as string | undefined;
 }
 
@@ -438,6 +461,15 @@ export function isEditableVersion(version: ApiResource): boolean {
 
 function findEditableVersion(versions: ApiResource[]): ApiResource | null {
 	return versions.find(isEditableVersion) ?? null;
+}
+
+/**
+ * The app info that name and subtitle belong to. While a version is being
+ * prepared an app has two of them, the one on sale and the editable one, and
+ * Apple does not document their order.
+ */
+export function currentAppInfo(appInfos: ApiResource[]): ApiResource {
+	return findEditableVersion(appInfos) ?? appInfos[0];
 }
 
 export class AppStoreProvider implements StoreProvider {
@@ -598,7 +630,7 @@ export class AppStoreProvider implements StoreProvider {
 				return [];
 			}
 
-			const latestInfo = appInfos[0] as ApiResource;
+			const latestInfo = currentAppInfo(appInfos as ApiResource[]);
 			const { data: localizations } = await readAll(
 				`appInfos/${latestInfo.id}/appInfoLocalizations`,
 			);
@@ -632,20 +664,19 @@ export class AppStoreProvider implements StoreProvider {
 				const locale = attrs.locale as string;
 				const versionLoc = versionLocByLang.get(locale);
 
+				// Empty, not left out: a new version starts without the What's New of
+				// the last one, and our copy has to lose it too.
 				return {
 					fullDesc: (versionLoc?.attributes?.description as string) ?? "",
 					keywords: (versionLoc?.attributes?.keywords as string) ?? "",
 					language: locale,
-					marketingUrl:
-						(versionLoc?.attributes?.marketingUrl as string) ?? undefined,
-					privacyUrl: (attrs.privacyPolicyUrl as string) ?? undefined,
-					promoText:
-						(versionLoc?.attributes?.promotionalText as string) ?? undefined,
+					marketingUrl: (versionLoc?.attributes?.marketingUrl as string) ?? "",
+					privacyUrl: (attrs.privacyPolicyUrl as string) ?? "",
+					promoText: (versionLoc?.attributes?.promotionalText as string) ?? "",
 					shortDesc: (attrs.subtitle as string) ?? "",
-					supportUrl:
-						(versionLoc?.attributes?.supportUrl as string) ?? undefined,
+					supportUrl: (versionLoc?.attributes?.supportUrl as string) ?? "",
 					title: (attrs.name as string) ?? "",
-					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? undefined,
+					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? "",
 				};
 			});
 
@@ -683,7 +714,7 @@ export class AppStoreProvider implements StoreProvider {
 				throw new Error(`No appInfos found for app ${appId}`);
 			}
 
-			const latestInfo = appInfos[0] as ApiResource;
+			const latestInfo = currentAppInfo(appInfos as ApiResource[]);
 			const { data: localizations } = await readAll(
 				`appInfos/${latestInfo.id}/appInfoLocalizations`,
 			);
@@ -697,6 +728,12 @@ export class AppStoreProvider implements StoreProvider {
 					`No localization found for language ${language} in app ${appId}`,
 				);
 			}
+
+			// One refused part does not stop the other, but the caller must know
+			// both: what was refused and what is in the store already.
+			const refused: string[] = [];
+			const saved: (keyof ListingUpdateData)[] = [];
+			let unavailable = false;
 
 			// Update appInfoLocalization (title, subtitle, privacyUrl)
 			const infoAttributes: Record<string, unknown> = {};
@@ -715,15 +752,19 @@ export class AppStoreProvider implements StoreProvider {
 						},
 						{ attributes: infoAttributes },
 					);
+					saved.push(...definedFields(data, APP_INFO_FIELDS));
 					log.info(
 						{ appId, fields: Object.keys(infoAttributes), language },
 						"Updated appInfoLocalization",
 					);
-				} catch (_infoErr) {
+				} catch (err) {
+					unavailable = isAscOutage(err, { write: true });
+					const fields = Object.keys(infoAttributes);
 					log.warn(
-						{ appId, fields: Object.keys(infoAttributes), language },
-						"Could not update appInfoLocalization (name/subtitle/privacyUrl) - app may not have an editable version. Continuing with version-level fields.",
+						{ appId, err, fields, language },
+						"App Store Connect refused the appInfoLocalization update",
 					);
+					refused.push(`${fields.join(", ")}: ${extractAscError(err)}`);
 				}
 			}
 
@@ -743,57 +784,50 @@ export class AppStoreProvider implements StoreProvider {
 				versionAttributes.supportUrl = data.supportUrl;
 
 			if (Object.keys(versionAttributes).length > 0) {
-				const editableVersion = await this.getEditableVersion(appId);
-
-				if (!editableVersion) {
-					log.warn(
-						{ appId },
-						"No editable app store version found; cannot update version-level fields. Create a new version first.",
-					);
-					return;
-				}
-
-				const { data: versionLocs } = await readAll(
-					`appStoreVersions/${editableVersion.id}/appStoreVersionLocalizations`,
-				);
-
-				const targetVersionLoc = (versionLocs as ApiResource[])?.find(
-					(loc) => loc.attributes.locale === language,
-				);
-
-				if (!targetVersionLoc) {
-					log.warn(
-						{ appId, language },
-						"No version localization found for language; skipping version-level fields",
-					);
-					return;
-				}
-
+				const fields = Object.keys(versionAttributes);
+				let writing = false;
 				try {
+					const versionLocId = await this.editableVersionLocalizationId(
+						appId,
+						language,
+					);
+					writing = true;
 					await update(
-						{
-							id: targetVersionLoc.id,
-							type: "appStoreVersionLocalizations",
-						},
+						{ id: versionLocId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionAttributes },
 					);
+					saved.push(...definedFields(data, VERSION_FIELDS));
 					log.info(
-						{ appId, fields: Object.keys(versionAttributes), language },
+						{ appId, fields, language },
 						"Updated appStoreVersionLocalization",
 					);
-				} catch (_versionErr) {
+				} catch (err) {
+					unavailable ||= isAscOutage(err, { write: writing });
 					log.warn(
-						{ appId, fields: Object.keys(versionAttributes), language },
-						"Could not update appStoreVersionLocalization - version may not be editable.",
+						{ appId, err, fields, language },
+						"App Store Connect refused the appStoreVersionLocalization update",
 					);
+					refused.push(`${fields.join(", ")}: ${extractAscError(err)}`);
 				}
+			}
+
+			if (refused.length > 0) {
+				buildError("storeApiError", {
+					info: refused.join("; "),
+					saved,
+					unavailable: unavailable && saved.length === 0,
+				});
 			}
 		} catch (err) {
 			log.error(
 				{ appId, err, language },
 				"Failed to update listing in App Store Connect",
 			);
-			throw err;
+			if (!(err instanceof Error)) throw err;
+			buildError("storeApiError", {
+				info: extractAscError(err),
+				unavailable: isAscOutage(err),
+			});
 		}
 	}
 
@@ -2767,6 +2801,33 @@ export class AppStoreProvider implements StoreProvider {
 			default:
 				return ascState?.toLowerCase() ?? "draft";
 		}
+	}
+
+	/** The localization that description, keywords and the like are saved to. */
+	private async editableVersionLocalizationId(
+		appId: string,
+		language: string,
+	): Promise<string> {
+		const version = await this.getEditableVersion(appId);
+		if (!version) {
+			throw new Error(
+				"no version can be edited in App Store Connect. Create a new version first, then publish again",
+			);
+		}
+
+		const { readAll } = await createAppStoreClient(this.credentials);
+		const { data } = await readAll(
+			`appStoreVersions/${version.id}/appStoreVersionLocalizations`,
+		);
+		const localization = (data as ApiResource[])?.find(
+			(loc) => loc.attributes.locale === language,
+		);
+		if (!localization) {
+			throw new Error(
+				`version ${version.attributes.versionString} has no ${language} localization in App Store Connect`,
+			);
+		}
+		return localization.id;
 	}
 
 	private async getEditableVersion(appId: string): Promise<ApiResource | null> {
