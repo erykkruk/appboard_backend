@@ -483,7 +483,9 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 			ref: "en-US",
 			status: "failed",
 		});
-		expect(result.report[0].error).toContain(NAME_REFUSAL);
+		expect(result.report[0].error).toContain(
+			`${NAME_REFUSAL} (the other changes of this language were saved)`,
+		);
 		expect(result.versionLocalizations.published).toBe(0);
 		expect((await versionDraft("en-US")).isDirty).toBe(true);
 	});
@@ -1375,6 +1377,79 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 				expect(results["en-US"]).toMatchObject({ replacedVersionDraft });
 			} finally {
 				translate.mockRestore();
+			}
+		});
+	});
+
+	describe("an edit that replaces a text of the listing draft", () => {
+		beforeEach(async () => {
+			await seedListing("en-US", { fullDesc: "Written for an hour" });
+			await seedVersionText("en-US", { description: "Old description" });
+		});
+
+		it("gives that text back", async () => {
+			expect(await editVersion("en-US", { description: "New" })).toEqual({
+				replacedListingDraft: { fullDesc: "Written for an hour" },
+				savedLocally: true,
+				updated: true,
+			});
+			// The listing draft has the edit now, so the next one replaces nothing.
+			expect(
+				await editVersion("en-US", { description: "Newer" }),
+			).not.toHaveProperty("replacedListingDraft");
+		});
+
+		it("names no text that nobody has edited or that stays the same", async () => {
+			expect(
+				await editVersion("en-US", {
+					description: "Written for an hour",
+					title: "New title",
+				}),
+			).not.toHaveProperty("replacedListingDraft");
+		});
+	});
+
+	describe("a text that comes back after it was thrown out", () => {
+		const undo = { leftoverFields: ["fullDesc", "keywords"] };
+
+		beforeEach(async () => {
+			await seedListing("en-US", { fullDesc: "Mine", title: "New title" });
+			await saveListing({ fullDesc: "Old description" });
+		});
+
+		it("does not replace a text that was saved in the meantime", async () => {
+			await saveListing({ fullDesc: "By an assistant" });
+
+			expect(
+				await saveListing({ fullDesc: "Mine", keywords: "mine", undo }),
+			).toMatchObject({
+				changedSince: ["fullDesc"],
+				listing: {
+					fullDesc: "By an assistant",
+					keywords: "mine",
+					leftoverFields: ["keywords"],
+				},
+			});
+		});
+
+		it("does not replace a text that was typed in the version editor since", async () => {
+			await seedVersionText("en-US", { description: "Old description" });
+			await editVersion("en-US", { description: "Typed since" });
+
+			expect(await saveListing({ fullDesc: "Mine", undo })).toMatchObject({
+				changedSince: ["fullDesc"],
+				listing: { fullDesc: "Typed since" },
+			});
+			expect((await versionDraft("en-US")).description).toBe("Typed since");
+		});
+
+		it("comes back once, also when it is asked for twice", async () => {
+			for (let i = 0; i < 2; i++) {
+				const answer = await saveListing({ fullDesc: "Mine", undo });
+				expect(answer).toMatchObject({
+					listing: { fullDesc: "Mine", leftoverFields: ["fullDesc"] },
+				});
+				expect(answer).not.toHaveProperty("changedSince");
 			}
 		});
 	});

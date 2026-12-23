@@ -184,9 +184,24 @@ function replacesWaiting(text: {
 	);
 }
 
+/** Whether a text that an edit replaces was unsent work of its own. */
+function isLost(text: {
+	before: unknown;
+	live: unknown;
+	next: string;
+	waiting: unknown;
+}): boolean {
+	return (
+		!sameText(text.waiting, text.before) &&
+		!sameText(text.waiting, text.live) &&
+		!sameText(text.waiting, text.next)
+	);
+}
+
 /**
  * An edit in the version editor also replaces the text a waiting listing draft
  * would send, so a later push of the listing cannot bring the older text back.
+ * Returns the texts of its own that the listing draft has lost by that.
  */
 export async function overrideListingDraft(
 	tx: Transaction,
@@ -194,36 +209,38 @@ export async function overrideListingDraft(
 	language: string,
 	edited: VersionText,
 	{ before, store }: { before: VersionRow; store: VersionRow },
-): Promise<void> {
-	if (Object.keys(edited).length === 0) return;
-	const [draft] = await tx
+): Promise<ListingText> {
+	const lost: ListingText = {};
+	if (Object.keys(edited).length === 0) return lost;
+	const rows = await tx
 		.select()
 		.from(listings)
-		.where(
-			and(
-				eq(listings.appId, appId),
-				eq(listings.language, language),
-				eq(listings.source, "draft"),
-				eq(listings.isDirty, true),
-			),
-		)
-		.limit(1);
-	if (!draft) return;
+		.where(and(eq(listings.appId, appId), eq(listings.language, language)));
+	const draft = rows.find((row) => row.source === "draft" && row.isDirty);
+	const live = rows.find((row) => row.source === "remote");
+	if (!draft) return lost;
 
 	const text: ListingText = {};
 	for (const key of LISTING_KEYS) {
 		const field = VERSION_FIELDS[key];
 		const next = edited[field];
+		if (next === undefined) continue;
+		const waiting = draft[key];
 		if (
-			next !== undefined &&
-			replacesWaiting({
+			!replacesWaiting({
 				before: before[field],
 				next,
 				store: store[field],
-				waiting: draft[key],
+				waiting,
 			})
 		)
-			text[key] = next;
+			continue;
+		text[key] = next;
+		if (
+			waiting &&
+			isLost({ before: before[field], live: live?.[key], next, waiting })
+		)
+			lost[key] = waiting;
 	}
 	if (Object.keys(text).length > 0)
 		await tx
@@ -233,6 +250,7 @@ export async function overrideListingDraft(
 				leftoverFields: draft.leftoverFields.filter((f) => !(f in text)),
 			})
 			.where(eq(listings.id, draft.id));
+	return lost;
 }
 
 /**
@@ -281,26 +299,24 @@ export async function overrideVersionDrafts(
 			const field = VERSION_FIELDS[key];
 			const next = edited[key];
 			if (next === undefined) continue;
-			const isSameEdit = sameText(draft[field], before?.[key]);
+			const waiting = draft[field];
 			if (
 				isUndo
-					? !isSameEdit
+					? !sameText(waiting, before?.[key])
 					: !replacesWaiting({
 							before: before?.[key],
 							next,
 							store: store?.[key],
-							waiting: draft[field],
+							waiting,
 						})
 			)
 				continue;
 			text[field] = next;
 			if (
-				draft[field] &&
-				!isSameEdit &&
-				!sameText(draft[field], next) &&
-				!sameText(draft[field], live?.[field])
+				waiting &&
+				isLost({ before: before?.[key], live: live?.[field], next, waiting })
 			)
-				lost[key] = draft[field];
+				lost[key] = waiting;
 		}
 		if (Object.keys(text).length > 0)
 			await tx
