@@ -1235,7 +1235,7 @@ export const tools: RegisteredTool[] = [
 				...(editedTwice.length > 0 && {
 					editedTwice,
 					editedTwiceNote:
-						"In these languages a person also edited the App Store version. A publish sends all texts of that version last, also the ones not listed here, so they win over the listing texts. Point this out to the user before they publish.",
+						"In these languages a person also edited the App Store version. A publish sends both. Where both change the same field, the listing text is the later edit and wins. Point this out to the user before they publish.",
 				}),
 				images: assets,
 				status:
