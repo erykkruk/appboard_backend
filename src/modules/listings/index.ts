@@ -1,6 +1,7 @@
 import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
+import { PublishingService } from "@/modules/publishing/publishing.service";
 import { keepConnection } from "@/utils/long-request";
 import {
 	exportQuery,
@@ -84,6 +85,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/diffs",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			const diffs = await ListingsService.getDraftDiffs(params.appId);
 			return { diffs };
 		},
@@ -100,6 +102,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			const result = await ListingsService.getAll(params.appId);
 			return { listings: result };
 		},
@@ -115,6 +118,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 		"/:appId/listings/:language",
 		async ({ params, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
+			await PublishingService.refreshStoreTexts(params.appId);
 			return ListingsService.getByLanguage(params.appId, params.language);
 		},
 		{
