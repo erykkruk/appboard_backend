@@ -1997,14 +1997,8 @@ export class PublishingService {
 
 		let published = 0;
 		const errors: string[] = [];
-		try {
-			const result = await ListingsService.publishDrafts(appId);
-			published += result.published;
-			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
-		} catch (err) {
-			errors.push(errorMessage(err));
-		}
 
+		// The version drafts first, as in publishAll: the last edit has to win.
 		const editableVersions = await db
 			.select({ externalId: appVersions.externalId })
 			.from(appVersions)
@@ -2025,6 +2019,14 @@ export class PublishingService {
 			} catch (err) {
 				errors.push(errorMessage(err));
 			}
+		}
+
+		try {
+			const result = await ListingsService.publishDrafts(appId);
+			published += result.published;
+			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
+		} catch (err) {
+			errors.push(errorMessage(err));
 		}
 		return { errors, published };
 	}
@@ -4014,86 +4016,10 @@ export class PublishingService {
 		// every publish unit is wrapped in its own try/catch and recorded here.
 		const report: PublishReportItem[] = [];
 
-		// --- Listings (per dirty draft language) ---
-		// Capture the languages we are about to publish so the report can record
-		// each one individually even though ListingsService.publish is batched.
-		const dirtyListingLangs = (
-			await db
-				.select({ language: listings.language })
-				.from(listings)
-				.where(
-					and(
-						eq(listings.appId, appId),
-						eq(listings.isDirty, true),
-						eq(listings.source, "draft"),
-					),
-				)
-		).map((row) => row.language);
-
-		let listingResult: { published: number } = { published: 0 };
-		try {
-			const { failures, published } =
-				await ListingsService.publishDrafts(appId);
-			listingResult = { published };
-			for (const language of dirtyListingLangs) {
-				const failure = failures.find((f) => f.language === language);
-				report.push(
-					failure
-						? {
-								error: failure.error,
-								kind: "listing",
-								ref: language,
-								status: "failed",
-							}
-						: { kind: "listing", ref: language, status: "published" },
-				);
-			}
-		} catch (err) {
-			const detail = errorMessage(err);
-			log.error({ appId, err: detail }, "Failed to publish listings");
-			for (const language of dirtyListingLangs) {
-				report.push({
-					error: detail,
-					kind: "listing",
-					ref: language,
-					status: "failed",
-				});
-			}
-		}
-
-		// --- Assets (per dirty asset) ---
-		const dirtyAssets = await db
-			.select({
-				fileName: assets.fileName,
-				id: assets.id,
-			})
-			.from(assets)
-			.where(and(eq(assets.appId, appId), eq(assets.isDirty, true)));
-
-		let assetResult: { published: number } = { published: 0 };
-		try {
-			assetResult = await AssetsService.publishAssets(appId);
-			for (const asset of dirtyAssets) {
-				report.push({
-					kind: "asset",
-					ref: asset.fileName ?? asset.id,
-					status: "published",
-				});
-			}
-		} catch (err) {
-			const detail = errorMessage(err);
-			log.error({ appId, err: detail }, "Failed to publish assets");
-			for (const asset of dirtyAssets) {
-				report.push({
-					error: detail,
-					kind: "asset",
-					ref: asset.fileName ?? asset.id,
-					status: "failed",
-				});
-			}
-		}
-
-		// Publish version localizations for App Store apps with editable versions
+		// --- Version drafts of App Store apps ---
+		// Before the listing drafts: an edit in the version editor also replaces
+		// the text of a waiting listing draft, so where the two still differ the
+		// listing was edited later, and the last edit has to win.
 		const versionLocResult: { published: number; errors?: string[] } = {
 			published: 0,
 		};
@@ -4175,6 +4101,85 @@ export class PublishingService {
 						});
 					}
 				}
+			}
+		}
+
+		// --- Listings (per dirty draft language) ---
+		// Capture the languages we are about to publish so the report can record
+		// each one individually even though ListingsService.publish is batched.
+		const dirtyListingLangs = (
+			await db
+				.select({ language: listings.language })
+				.from(listings)
+				.where(
+					and(
+						eq(listings.appId, appId),
+						eq(listings.isDirty, true),
+						eq(listings.source, "draft"),
+					),
+				)
+		).map((row) => row.language);
+
+		let listingResult: { published: number } = { published: 0 };
+		try {
+			const { failures, published } =
+				await ListingsService.publishDrafts(appId);
+			listingResult = { published };
+			for (const language of dirtyListingLangs) {
+				const failure = failures.find((f) => f.language === language);
+				report.push(
+					failure
+						? {
+								error: failure.error,
+								kind: "listing",
+								ref: language,
+								status: "failed",
+							}
+						: { kind: "listing", ref: language, status: "published" },
+				);
+			}
+		} catch (err) {
+			const detail = errorMessage(err);
+			log.error({ appId, err: detail }, "Failed to publish listings");
+			for (const language of dirtyListingLangs) {
+				report.push({
+					error: detail,
+					kind: "listing",
+					ref: language,
+					status: "failed",
+				});
+			}
+		}
+
+		// --- Assets (per dirty asset) ---
+		const dirtyAssets = await db
+			.select({
+				fileName: assets.fileName,
+				id: assets.id,
+			})
+			.from(assets)
+			.where(and(eq(assets.appId, appId), eq(assets.isDirty, true)));
+
+		let assetResult: { published: number } = { published: 0 };
+		try {
+			assetResult = await AssetsService.publishAssets(appId);
+			for (const asset of dirtyAssets) {
+				report.push({
+					kind: "asset",
+					ref: asset.fileName ?? asset.id,
+					status: "published",
+				});
+			}
+		} catch (err) {
+			const detail = errorMessage(err);
+			log.error({ appId, err: detail }, "Failed to publish assets");
+			for (const asset of dirtyAssets) {
+				report.push({
+					error: detail,
+					kind: "asset",
+					ref: asset.fileName ?? asset.id,
+					status: "failed",
+				});
 			}
 		}
 
