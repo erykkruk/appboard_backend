@@ -581,8 +581,8 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		await PublishingService.publishAll(appId);
 
 		expect(asc.updates.map((u) => [u.id, u.attributes])).toEqual([
-			[`${EDITABLE_INFO}-en-US`, { name: "New title" }],
 			[`${EDITABLE_INFO}-pl`, { name: "Nowy tytul" }],
+			[`${EDITABLE_INFO}-en-US`, { name: "New title" }],
 			[`${EDITABLE_INFO}-en-US`, { name: "Newer" }],
 		]);
 	});
@@ -1084,6 +1084,39 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 		expect(asc.updates).toEqual([]);
 		expect((await listing("en-US", "draft")).fullDesc).toBe("Old description");
+	});
+
+	it.each([
+		"publishAll",
+		"publishAllDirtyLocalizations",
+	] as const)("lets a newer listing edit win over the version editor in %s", async (push) => {
+		await seedListing("en-US", {});
+		await seedVersionText("en-US", { description: "Old description" });
+		await editVersion("en-US", {
+			description: "Older, from the version",
+			keywords: "new,words",
+		});
+		await ListingsService.updateDraft(appId, "en-US", {
+			fullDesc: "Newer, from the listing",
+		});
+
+		await PublishingService[push](appId);
+
+		expect(asc.updates.at(-1)).toEqual({
+			attributes: { description: "Newer, from the listing" },
+			id: "version-loc-en-US",
+		});
+		expect(await editorText("en-US")).toMatchObject({
+			description: "Newer, from the listing",
+			keywords: "new,words",
+		});
+		expect((await PublishingService.getOverview(appId)).hasPendingChanges).toBe(
+			false,
+		);
+
+		asc.updates.length = 0;
+		await PublishingService[push](appId);
+		expect(asc.updates).toEqual([]);
 	});
 
 	it("compares both drafts with what the other one has sent", async () => {
