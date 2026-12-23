@@ -116,10 +116,17 @@ function fakeAsc(): AscState {
 	};
 
 	const client = {
-		create: async (options: { type: string }) => {
+		create: async (options: {
+			attributes?: { locale?: string };
+			type: string;
+		}) => {
 			const refusal = state.refuse.get(options.type);
 			if (refusal) throw refusal;
 			state.submitted.push(options.type);
+			if (options.attributes?.locale) {
+				state.infoLocales.push(options.attributes.locale);
+				state.versionLocales.push(options.attributes.locale);
+			}
 			return resource(options.type, "created-1", {});
 		},
 		// Only the reference data of the iPhone Duo screenshots is read this way.
@@ -172,6 +179,11 @@ function fakeAsc(): AscState {
 				return { data };
 			}
 			return { data: [] };
+		},
+		remove: async ({ id }: { id: string }) => {
+			state.versionLocales = state.versionLocales.filter(
+				(locale) => id !== `version-loc-${locale}`,
+			);
 		},
 		update: async (
 			target: { id: string },
@@ -1379,6 +1391,46 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 				translate.mockRestore();
 			}
 		});
+
+		it("gives that text back from the translation of one field", async () => {
+			await seedListing("en-US", {});
+			await seedListing("pl", { fullDesc: "Nowy opis" });
+			const translate = spyOn(
+				AIService,
+				"translateLocalization",
+			).mockResolvedValue({
+				model: "test",
+				translations: { description: "Translated" },
+			});
+			try {
+				const { results } = await ListingsService.translateFieldFromLanguage(
+					getTestWorkspaceId(),
+					appId,
+					"pl",
+					"description",
+				);
+				expect(results["en-US"]).toMatchObject({ replacedVersionDraft });
+			} finally {
+				translate.mockRestore();
+			}
+		});
+
+		it("gives that text back from an import", async () => {
+			const rows = [{ fullDesc: "From a file", language: "en-US" }];
+
+			expect(
+				await ListingsService.importListings(
+					appId,
+					new File([JSON.stringify(rows)], "texts.json", {
+						type: "application/json",
+					}),
+				),
+			).toEqual({
+				errors: [],
+				imported: 1,
+				replacedVersionDrafts: { "en-US": replacedVersionDraft },
+			});
+		});
 	});
 
 	describe("an edit that replaces a text of the listing draft", () => {
@@ -1692,6 +1744,171 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 			expect(reads).toBe(1);
 			expect((await listing("en-US", "remote")).title).toBe("Play title");
 		});
+	});
+
+	describe("a language that comes and goes", () => {
+		it("takes its unsent texts with it when it is removed here", async () => {
+			await seedListing("en-US", { title: "New title" });
+			await seedVersionDraft("pl", { description: "Nowy opis" });
+
+			await PublishingService.deleteVersionLocalization(
+				appId,
+				"version-loc-pl",
+			);
+
+			expect(
+				(await PublishingService.getOverview(appId)).listings.changes,
+			).toEqual([{ fields: ["title"], language: "en-US" }]);
+			expect(
+				await PublishingService.publishAll(appId, { submitForReview: true }),
+			).toMatchObject({
+				report: [{ ref: "en-US", status: "published" }],
+				submittedForReview: true,
+			});
+		});
+
+		it("keeps its texts here when the store refuses to remove it", async () => {
+			await seedVersionDraft("pl", { description: "Nowy opis" });
+			spyOn(
+				await ascClient.createAppStoreClient({}),
+				"remove",
+			).mockRejectedValue(appleRefusal("The version is in review"));
+
+			await expect(
+				PublishingService.deleteVersionLocalization(appId, "version-loc-pl"),
+			).rejects.toMatchObject({ response: { code: "STORE_API_ERROR" } });
+
+			expect((await versionDraft("pl")).description).toBe("Nowy opis");
+		});
+
+		it("leaves the text of the version editor when it is removed in the store", async () => {
+			await seedListing("pl", { fullDesc: "Waits in the listing" });
+			await seedVersionDraft("pl", { description: "Waits in the version" });
+			asc.versionLocales = ["en-US"];
+
+			await PublishingService.getOverview(appId);
+
+			expect(await listing("pl", "draft")).toMatchObject({
+				fullDesc: "Waits in the version",
+				leftoverFields: ["fullDesc"],
+			});
+		});
+
+		it("is sent under its new id when it was removed and added again", async () => {
+			await seedVersionDraft("pl", { description: "Nowy opis" });
+			await db
+				.update(versionLocalizations)
+				.set({ externalId: "version-loc-before" })
+				.where(eq(versionLocalizations.appId, appId));
+			await PublishingService.syncVersions(appId);
+
+			await PublishingService.publishVersionLocalizations(appId, VERSION);
+
+			expect(asc.updates).toEqual([
+				{ attributes: { description: "Nowy opis" }, id: "version-loc-pl" },
+			]);
+		});
+
+		it("is published although its draft was thrown out on the way", async () => {
+			await ListingsService.updateDraft(appId, "pl", { title: "Nowy" });
+			await seedListing("en-US", { title: "New title" });
+			asc.onUpdate = async () => {
+				await db
+					.delete(listings)
+					.where(
+						and(
+							eq(listings.appId, appId),
+							eq(listings.language, "pl"),
+							eq(listings.source, "draft"),
+						),
+					);
+			};
+
+			const { report } = await PublishingService.publishAll(appId);
+
+			expect(report.map(({ ref, status }) => [ref, status]).sort()).toEqual([
+				["en-US", "published"],
+				["pl", "published"],
+			]);
+			expect((await listing("pl", "remote")).title).toBe("Nowy");
+			const entries = await db
+				.select()
+				.from(listingHistory)
+				.where(eq(listingHistory.appId, appId));
+			expect(entries.find(({ language }) => language === "pl")).toMatchObject({
+				listingId: null,
+				newValue: "Nowy",
+			});
+		});
+
+		it("gets no translation of a text that was prepared for it", async () => {
+			asc.titles.set(EDITABLE_INFO, "Store title");
+			asc.versionTexts = { description: "Store description" };
+			await PublishingService.syncVersions(appId);
+			await ListingsService.updateDraft(appId, "de-DE", { title: "Meins" });
+			const translate = spyOn(
+				AIService,
+				"translateLocalization",
+			).mockResolvedValue({
+				model: "test",
+				translations: { description: "Beschreibung" },
+			});
+			try {
+				expect(
+					await PublishingService.addVersionLocalizationWithTranslation(
+						appId,
+						VERSION,
+						"de-DE",
+						"en-US",
+						getTestWorkspaceId(),
+					),
+				).toMatchObject({ translated: true });
+				expect(translate.mock.calls[0][4]).toEqual({
+					description: "Store description",
+				});
+			} finally {
+				translate.mockRestore();
+			}
+			expect((await listing("de-DE", "draft")).title).toBe("Meins");
+			expect((await versionDraft("de-DE")).description).toBe("Beschreibung");
+		});
+	});
+
+	it("refuses a second publish until the first one is done", async () => {
+		await seedListing("en-US", { title: "New title" });
+		const second: unknown[] = [];
+		duringPublish(async () => {
+			for (const publish of [
+				() => ListingsService.publish(appId),
+				() => PublishingService.publishAll(appId),
+				() => PublishingService.publishAllDirtyLocalizations(appId),
+			])
+				second.push(await publish().catch((err: unknown) => err));
+			await seedVersion();
+			second.push(
+				await PublishingService.publishVersionLocalizations(
+					appId,
+					VERSION,
+				).catch((err: unknown) => err),
+			);
+		});
+
+		await PublishingService.publishAll(appId);
+
+		expect(second).toHaveLength(4);
+		for (const answer of second)
+			expect(answer).toMatchObject({
+				code: 409,
+				response: { code: "PUBLISH_RUNNING" },
+			});
+		expect((await PublishingService.publishAll(appId)).report).toEqual([]);
+	});
+
+	it("counts no language for which nothing was sent", async () => {
+		await seedListing("en-US", {});
+
+		expect(await ListingsService.publish(appId)).toEqual({ published: 0 });
+		expect((await listing("en-US", "draft")).isDirty).toBe(false);
 	});
 
 	describe("listing texts from before 0.30.5", () => {
@@ -2197,6 +2414,60 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 				description: "Waits in the listing",
 				keywords: "waits,in,the,version",
 			});
+		});
+
+		it("takes the store text where a push holds an older one back", async () => {
+			await ListingsService.updateDraft(appId, "en-US", { fullDesc: "Older" });
+			await db
+				.update(listings)
+				.set({ leftoverFields: ["fullDesc"] })
+				.where(and(eq(listings.appId, appId), eq(listings.language, "en-US")));
+
+			await copyToPolish();
+
+			expect((await versionDraft("pl")).description).toBe("Old description");
+			const translate = spyOn(
+				AIService,
+				"translateLocalization",
+			).mockResolvedValue({ model: "test", translations: {} });
+			try {
+				await ListingsService.translateFromLanguage(
+					getTestWorkspaceId(),
+					appId,
+					"en-US",
+				);
+				expect(translate.mock.calls[0][4]).toEqual({
+					description: "Old description",
+					keywords: "old,words",
+				});
+			} finally {
+				translate.mockRestore();
+			}
+		});
+
+		it("empties nothing where the source has no text", async () => {
+			const isText = (language: string) =>
+				and(
+					eq(versionLocalizations.appId, appId),
+					eq(versionLocalizations.language, language),
+				);
+			await db
+				.update(versionLocalizations)
+				.set({ keywords: "", subtitle: "" })
+				.where(isText("en-US"));
+			await db
+				.update(versionLocalizations)
+				.set({ keywords: "nasze,slowa", subtitle: "Nasz podtytul" })
+				.where(isText("pl"));
+
+			await copyToPolish();
+
+			expect(await versionDraft("pl")).toMatchObject({
+				description: "Old description",
+				keywords: "nasze,slowa",
+				subtitle: "Nasz podtytul",
+			});
+			expect((await listing("pl", "draft")).shortDesc).not.toBe("");
 		});
 
 		it("takes the later of two edits", async () => {
