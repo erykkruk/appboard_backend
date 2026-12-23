@@ -351,25 +351,36 @@ type ListingTexts = { [field: string]: unknown; isDirty: boolean };
 /**
  * Texts someone prepared and nobody published, about to be replaced. AppBoard
  * keeps only published texts, so the answer is the last place to find them.
+ * `inVersionEditor` are the ones the save has replaced in the version editor,
+ * which holds the same text as the draft most of the time.
  */
 function replacedDraft(
 	draft: ListingTexts | undefined,
 	live: ListingTexts | undefined,
 	next: Record<string, unknown>,
+	inVersionEditor: Record<string, unknown> = {},
 ) {
-	if (!draft?.isDirty) return {};
-	const replaced = Object.entries(draft).filter(
-		([field, text]) =>
-			typeof next[field] === "string" &&
-			typeof text === "string" &&
-			text !== "" &&
-			text !== next[field] &&
-			text !== live?.[field],
+	const replaced = Object.fromEntries(
+		Object.entries(draft?.isDirty ? draft : {}).filter(
+			([field, text]) =>
+				typeof next[field] === "string" &&
+				typeof text === "string" &&
+				text !== "" &&
+				text !== next[field] &&
+				text !== live?.[field],
+		),
 	);
-	if (replaced.length === 0) return {};
+	const others = Object.fromEntries(
+		Object.entries(inVersionEditor).filter(
+			([field, text]) => text !== "" && text !== replaced[field],
+		),
+	);
+	const hasReplaced = Object.keys(replaced).length > 0;
+	const hasOthers = Object.keys(others).length > 0;
 	return {
-		replacedDraft: Object.fromEntries(replaced),
-		replacedDraftNote: REPLACED_NOTE,
+		...(hasReplaced && { replacedDraft: replaced }),
+		...(hasOthers && { replacedVersionDraft: others }),
+		...((hasReplaced || hasOthers) && { replacedDraftNote: REPLACED_NOTE }),
 	};
 }
 
@@ -413,7 +424,7 @@ function olderTexts(
 }
 
 const LEFTOVERS_NOTE =
-	"Drafts from before AppBoard 0.30.5, which never sent them. The store may have a newer text, so publishing_publish leaves them out. On the page behind the link the user sees both texts and publishes or drops them.";
+	"Older texts: saved before AppBoard 0.30.5, which never sent them, or in a language that was removed in App Store Connect since. The store may have a newer text, so publishing_publish leaves them out. On the page behind the link the user sees both texts and publishes or drops them.";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -957,7 +968,7 @@ export const tools: RegisteredTool[] = [
 						: "Nothing saved. Send at least one text, e.g. title.",
 				);
 			}
-			const { listing } = await api
+			const { listing, replacedVersionDraft } = await api
 				.listings({ language })
 				.put(saved)
 				.then(unwrap);
@@ -978,7 +989,7 @@ export const tools: RegisteredTool[] = [
 					language,
 					status:
 						"Removed from AppBoard. If the language was published before, the store still has it and a sync brings it back: the user deletes it in App Store Connect or the Play Console.",
-					...replacedDraft(draft, live, saved),
+					...replacedDraft(draft, live, saved, replacedVersionDraft),
 				};
 			}
 			const tooLong = tooLongFields(app.platform, saved);
@@ -993,7 +1004,7 @@ export const tools: RegisteredTool[] = [
 				status: cleared
 					? "Saved as a draft: empty texts. Not published. This does not remove the language from the store: the user does that in App Store Connect or the Play Console. To take the empty texts back, save the store texts again."
 					: "Saved as a draft. Not published.",
-				...replacedDraft(draft, live, saved),
+				...replacedDraft(draft, live, saved, replacedVersionDraft),
 				...olderTexts(app, draft, live, names),
 				...(names.some((name) => TRANSLATION_SETTINGS.includes(name)) && {
 					settingsNote:
@@ -1128,19 +1139,33 @@ export const tools: RegisteredTool[] = [
 				);
 			let room = REPLACED_LIMIT;
 			const replaced = drafts.flatMap(({ language, ...next }) => {
-				const { replacedDraft: texts } = replacedDraft(
+				const {
+					replacedDraft: texts = {},
+					replacedDraftNote,
+					...inVersionEditor
+				} = replacedDraft(
 					old(language, "draft"),
 					old(language, "remote"),
 					Object.fromEntries(
 						LISTING_TEXTS.map((field) => [field, next[field]]),
 					),
+					results[language]?.replacedVersionDraft,
 				);
-				if (!texts) return [];
-				room -= JSON.stringify(texts).length;
+				if (!replacedDraftNote) return [];
+				const lost = { ...texts, ...inVersionEditor };
+				room -= JSON.stringify(lost).length;
 				return [
 					room >= 0
-						? { language, ...texts }
-						: { language, notShown: Object.keys(texts) },
+						? { language, ...lost }
+						: {
+								language,
+								notShown: [
+									...new Set([
+										...Object.keys(texts),
+										...Object.keys(inVersionEditor.replacedVersionDraft ?? {}),
+									]),
+								],
+							},
 				];
 			});
 			const alsoPending = drafts.flatMap(({ language, ...next }) => {
@@ -1256,7 +1281,7 @@ export const tools: RegisteredTool[] = [
 						change.isLeftover &&
 						(!input.language || change.language === input.language),
 				)
-				.map((change) => change.language);
+				.map(({ fields, language }) => ({ fields, language }));
 			return {
 				changes,
 				count: changes.length,
@@ -1761,7 +1786,7 @@ export const tools: RegisteredTool[] = [
 		description:
 			"Use only when the user asked to publish. It is public: every pending " +
 			"change of the app goes to the store, changes made by other people " +
-			"included, except the drafts changes_get lists as leftovers. Read " +
+			"included, except the texts changes_get lists as leftovers. Read " +
 			"changes_get first. On the App Store the texts go into " +
 			"the version in preparation, and customers see them when that version " +
 			"is released; submitForReview also hands it to Apple's review. " +
@@ -1940,7 +1965,7 @@ export const tools: RegisteredTool[] = [
 					"This app has no such history entry. Use history_list to find it.",
 				);
 			}
-			await api
+			const { replacedVersionDraft } = await api
 				.history({ historyId: input.historyId })
 				.rollback.post()
 				.then(unwrap);
@@ -1956,7 +1981,12 @@ export const tools: RegisteredTool[] = [
 				status: text
 					? "Saved as a draft. Not published."
 					: "Saved as a draft: an empty text, as before that change. Not published.",
-				...replacedDraft(row("draft"), row("remote"), { [entry.field]: text }),
+				...replacedDraft(
+					row("draft"),
+					row("remote"),
+					{ [entry.field]: text },
+					replacedVersionDraft,
+				),
 				...olderTexts(app, row("draft"), row("remote"), [entry.field]),
 			};
 		},

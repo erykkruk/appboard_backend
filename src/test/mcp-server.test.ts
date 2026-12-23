@@ -537,14 +537,17 @@ describe("MCP server", () => {
 						const entry = { field: "title", id: ROW_ID, language: "pl" };
 						return { body: { history: [{ ...entry, oldValue: "Before" }] } };
 					}
+					if (path.endsWith("/rollback"))
+						return { body: { replacedVersionDraft: { title: "Version" } } };
 					return { body: { app: { store: { connectionMode } } } };
 				},
 			);
 			return JSON.parse(first) as Record<string, unknown>;
 		};
-		expect(
-			(await rollback({ isDirty: true, title: "Waiting" })).replacedDraft,
-		).toEqual({ title: "Waiting" });
+		expect(await rollback({ isDirty: true, title: "Waiting" })).toMatchObject({
+			replacedDraft: { title: "Waiting" },
+			replacedVersionDraft: { title: "Version" },
+		});
 		const sent = { fullDesc: "Old", isDirty: false, title: "Live" };
 		const clean = await rollback(sent);
 		expect(clean.replacedDraft).toBeUndefined();
@@ -587,7 +590,12 @@ describe("MCP server", () => {
 					translated = true;
 					return {
 						body: {
-							results: { "de-DE": {}, fr: {}, it: {}, pl: {} },
+							results: {
+								"de-DE": { replacedVersionDraft: { fullDesc: "Neu" } },
+								fr: { replacedVersionDraft: { fullDesc: long } },
+								it: {},
+								pl: { replacedVersionDraft: { fullDesc: "Z wersji" } },
+							},
 							translated: 4,
 						},
 					};
@@ -631,7 +639,13 @@ describe("MCP server", () => {
 			alsoPending: [{ fields: ["whatsNew"], language: "de-DE" }],
 			olderSource: ["fullDesc"],
 			replacedDrafts: [
-				{ fullDesc: "Moje", language: "pl" },
+				{
+					fullDesc: "Moje",
+					language: "pl",
+					replacedVersionDraft: { fullDesc: "Z wersji" },
+				},
+				{ language: "de-DE", replacedVersionDraft: { fullDesc: "Neu" } },
+				// The same text waited in both editors.
 				{ fullDesc: long, language: "fr" },
 				// The answer has room for some long texts, not for every language.
 				{ language: "it", notShown: ["fullDesc"] },
@@ -715,7 +729,7 @@ describe("MCP server", () => {
 		expect(await read(twice)).toMatchObject({
 			count: 4,
 			editedTwice: [{ field: "fullDesc", language: "en-US" }],
-			leftovers: ["en-US"],
+			leftovers: [{ fields: ["fullDesc"], language: "en-US" }],
 		});
 		const pl = await read(twice, { language: "pl" });
 		expect(pl.editedTwice).toBeUndefined();
