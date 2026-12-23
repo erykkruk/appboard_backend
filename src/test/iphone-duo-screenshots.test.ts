@@ -15,6 +15,7 @@ import { AssetsService } from "@/modules/assets/assets.service";
 import { publishingController } from "@/modules/publishing";
 import { AppStoreProvider } from "@/providers/app-store";
 import {
+	type AssetLibraryRefData,
 	addDuoScreenshots,
 	clearDuoGroupCache,
 	copyDuoScreenshots,
@@ -52,11 +53,12 @@ const NO_WAIT = { intervalMs: 1, maxAttempts: 2 };
 
 const originalFetch = globalThis.fetch;
 
-function setUpStore() {
+function setUpStore(refData?: AssetLibraryRefData) {
 	clearDuoGroupCache();
 	const store = createFakeAppStoreConnect({
 		appleAppId: APPLE_APP_ID,
 		localizations: { "en-US": EN, pl: PL },
+		refData,
 	});
 	globalThis.fetch = store.fetchStub;
 	return store;
@@ -231,7 +233,9 @@ describe("adding iPhone Duo screenshots", () => {
 				localizationId: EN,
 				pollOptions: NO_WAIT,
 			}),
-		).rejects.toThrow("rejected by Apple");
+		).rejects.toThrow(
+			"iPhone Duo screenshot bad.png was rejected by Apple: Apple gave no reason",
+		);
 
 		expect(store.duoFiles(EN)).toEqual([]);
 		expect(store.images.size).toBe(0);
@@ -442,7 +446,7 @@ describe("adding iPhone Duo screenshots", () => {
 				files: await files("wrong-size.png"),
 				localizationId: EN,
 			}),
-		).rejects.toThrow("rejected by Apple");
+		).rejects.toThrow("screenshot wrong-size.png was rejected by Apple");
 
 		expect(store.duoFiles(EN)).toEqual([]);
 		expect(store.images.size).toBe(0);
@@ -674,6 +678,7 @@ describe("publishing endpoints with iPhone Duo", () => {
 		return body as {
 			screenshots: ListedScreenshot[];
 			unavailableDisplayTypes: string[];
+			unavailableReasons: Record<string, string>;
 		};
 	};
 
@@ -748,6 +753,40 @@ describe("publishing endpoints with iPhone Duo", () => {
 
 		expect(screenshots.map((s) => s.displayType)).toEqual(["APP_IPHONE_65"]);
 		expect(unavailableDisplayTypes).toEqual(["APP_IPHONE_DUO"]);
+	});
+
+	it("copies every other device for an account without iPhone Duo and says why there is none", async () => {
+		store = setUpStore({ placementProfileGroups: [] });
+		spyOn(ascClient, "createAppStoreClient").mockResolvedValue(store.client);
+		await upload("APP_IPHONE_65", PHONE, "phone.png");
+
+		expect((await copy()).body).toEqual({
+			copied: 1,
+			results: [{ copied: 1, targetLanguage: "pl" }],
+		});
+		expect((await copy("APP_IPHONE_DUO")).status).toBe(502);
+		expect((await list()).unavailableReasons).toEqual({
+			APP_IPHONE_DUO:
+				"App Store Connect does not offer iPhone Duo screenshots for this account",
+		});
+	});
+
+	it("splits a panorama of two outer displays", async () => {
+		const { body, status } = await split("APP_IPHONE_DUO", OUTER, 2, {
+			targetHeight: String(OUTER.height),
+			targetWidth: String(OUTER.width),
+		});
+
+		expect({ status, uploaded: body.uploaded }).toEqual({
+			status: 200,
+			uploaded: 2,
+		});
+		expect(
+			(await list()).screenshots.map(({ height, width }) => [width, height]),
+		).toEqual([
+			[OUTER.width, OUTER.height],
+			[OUTER.width, OUTER.height],
+		]);
 	});
 
 	it("reorders, deletes one and deletes all by the listed ids", async () => {

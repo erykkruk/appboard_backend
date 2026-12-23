@@ -45,6 +45,7 @@ import {
 	type DuoScreenshot,
 	type DuoScreenshotFile,
 	IPHONE_DUO_DISPLAY_TYPE,
+	isDuoNotOffered,
 	isDuoScreenshotId,
 	isDuoScreenshotSetId,
 	listDuoScreenshots,
@@ -321,10 +322,38 @@ interface CropParams {
 const MIN_SPLIT_PARTS = 2;
 const MAX_SPLIT_PARTS = 10;
 const MIN_PANORAMA_RATIO = 1.5;
+/** Room for rounding when a picture is measured against the accepted sizes. */
+const PANORAMA_TOLERANCE = 0.02;
+/** Sizes that fit a panorama this equally well are the same shape. */
+const SAME_FIT = 0.005;
 const MAX_SCREENSHOTS_PER_SET = 10;
 const MAX_PIXEL_COUNT = 100_000_000;
 const FETCH_TIMEOUT_MS = 30_000;
 const MAX_DOWNLOAD_SIZE = 50 * 1024 * 1024; // 50 MB
+
+/** Two pictures of the narrowest accepted size, side by side. */
+function minPanoramaRatio(sizes: [number, number][]): number {
+	const narrowest = Math.min(...sizes.map(([w, h]) => w / h));
+	return Math.min(
+		MIN_PANORAMA_RATIO,
+		MIN_SPLIT_PARTS * narrowest * (1 - PANORAMA_TOLERANCE),
+	);
+}
+
+/** The first size that fills a panorama with whole pictures. */
+function bestSplitSize<T extends { height: number; width: number }>(
+	sizes: T[],
+	panorama: { height: number; width: number },
+): T {
+	const misfit = (size: T) => {
+		const pictures =
+			(panorama.width * size.height) / (panorama.height * size.width);
+		const whole = Math.max(MIN_SPLIT_PARTS, Math.round(pictures));
+		return Math.abs(pictures / whole - 1);
+	};
+	const best = Math.min(...sizes.map(misfit));
+	return sizes.find((size) => misfit(size) <= best + SAME_FIT) ?? sizes[0];
+}
 
 async function processScreenshot(
 	inputBuffer: Buffer,
@@ -2446,7 +2475,8 @@ export class PublishingService {
 			url: string;
 			width: number | null;
 		}[] = [];
-		const unavailableDisplayTypes = new Set<string>();
+		/** Why the screenshots of a display type are not in the list. */
+		const unavailableReasons: Record<string, string> = {};
 
 		for (const loc of versionLocs as ApiResource[]) {
 			const locale = loc.attributes.locale as string;
@@ -2454,7 +2484,7 @@ export class PublishingService {
 			// Started next to the sets, so the second lookup adds no waiting time.
 			// Once it failed, the other languages are not asked: each would wait
 			// through its own retries.
-			const duoLookup = unavailableDisplayTypes.has(IPHONE_DUO_DISPLAY_TYPE)
+			const duoLookup = unavailableReasons[IPHONE_DUO_DISPLAY_TYPE]
 				? null
 				: PublishingService.readDuoScreenshots(client, loc.id);
 
@@ -2493,10 +2523,11 @@ export class PublishingService {
 				}
 			}
 
-			const duoScreenshots = await duoLookup;
-			if (!duoScreenshots) unavailableDisplayTypes.add(IPHONE_DUO_DISPLAY_TYPE);
+			const duoRead = await duoLookup;
+			if (duoRead?.error)
+				unavailableReasons[IPHONE_DUO_DISPLAY_TYPE] = duoRead.error;
 
-			for (const duo of duoScreenshots ?? []) {
+			for (const duo of duoRead?.screenshots ?? []) {
 				screenshots.push({
 					deviceType: DISPLAY_TYPE_NAMES[IPHONE_DUO_DISPLAY_TYPE],
 					displayType: IPHONE_DUO_DISPLAY_TYPE,
@@ -2520,27 +2551,34 @@ export class PublishingService {
 			screenshots,
 			// Not read is not the same as "none uploaded": the caller has to be able
 			// to tell an empty device from one the store did not answer for.
-			unavailableDisplayTypes: [...unavailableDisplayTypes],
+			unavailableDisplayTypes: Object.keys(unavailableReasons),
+			unavailableReasons,
 		};
 	}
 
 	/**
 	 * iPhone Duo screenshots come from a different Apple API than every other
 	 * device, so a failure there must not take the other devices down with it.
-	 * Null = Apple did not answer.
 	 */
 	private static async readDuoScreenshots(
 		client: ApiClient,
 		localizationId: string,
-	): Promise<DuoScreenshot[] | null> {
+	): Promise<{ error?: string; screenshots?: DuoScreenshot[] }> {
 		try {
-			return await listDuoScreenshots(client, localizationId, OPTIONAL_READ);
+			return {
+				screenshots: await listDuoScreenshots(
+					client,
+					localizationId,
+					OPTIONAL_READ,
+				),
+			};
 		} catch (err) {
+			const error = extractAscError(err);
 			log.warn(
-				{ detail: extractAscError(err), localizationId },
+				{ detail: error, localizationId },
 				"Could not read iPhone Duo screenshots",
 			);
-			return null;
+			return { error };
 		}
 	}
 
@@ -2768,7 +2806,7 @@ export class PublishingService {
 				client,
 				screenshot,
 				processed.buffer,
-				"screenshot",
+				`screenshot ${pngName}`,
 			);
 
 			log.info(
@@ -2936,22 +2974,23 @@ export class PublishingService {
 		if (imgWidth === 0 || imgHeight === 0)
 			buildError("badRequest", { info: "Could not read image dimensions" });
 
-		if (!skipPanoramaCheck && imgWidth < imgHeight * MIN_PANORAMA_RATIO) {
+		const sizes = REQUIRED_SIZES[displayType];
+		if (!sizes?.length) {
 			buildError("badRequest", {
-				info: `Image must be a panorama (width must be at least ${MIN_PANORAMA_RATIO}x height)`,
+				info: `Unknown display type: ${displayType}`,
+			});
+		}
+
+		const minRatio = minPanoramaRatio(sizes);
+		if (!skipPanoramaCheck && imgWidth < imgHeight * minRatio) {
+			buildError("badRequest", {
+				info: `Image must be a panorama (width must be at least ${minRatio.toFixed(2)}x height)`,
 			});
 		}
 
 		if (imgWidth * imgHeight > MAX_PIXEL_COUNT) {
 			buildError("badRequest", {
 				info: `Image too large: ${imgWidth}x${imgHeight} exceeds maximum of ${MAX_PIXEL_COUNT} pixels`,
-			});
-		}
-
-		const sizes = REQUIRED_SIZES[displayType];
-		if (!sizes?.length) {
-			buildError("badRequest", {
-				info: `Unknown display type: ${displayType}`,
 			});
 		}
 
@@ -2977,17 +3016,23 @@ export class PublishingService {
 			parts,
 		);
 
-		// Available portrait sizes for user selection
+		// Available portrait sizes for user selection. The inner iPhone Duo display
+		// is held in landscape as well.
 		const portraitSizes = sizes.filter(([w, h]) => h >= w);
 		const availableSizes = (
-			portraitSizes.length > 0 ? portraitSizes : sizes
+			displayType === IPHONE_DUO_DISPLAY_TYPE || portraitSizes.length === 0
+				? sizes
+				: portraitSizes
 		).map(([w, h]) => ({ height: h, width: w }));
+		const suggestedSize = bestSplitSize(availableSizes, {
+			height: originalHeight,
+			width: originalWidth,
+		});
 
-		// Use user-chosen size or default to first portrait size
+		// Use user-chosen size or default to the one that fits the picture
 		if (!targetWidth || !targetHeight) {
-			const defaultSize = availableSizes[0];
-			targetWidth = defaultSize.width;
-			targetHeight = defaultSize.height;
+			targetWidth = suggestedSize.width;
+			targetHeight = suggestedSize.height;
 		}
 
 		const partWidth = Math.floor(originalWidth / parts);
@@ -3034,6 +3079,7 @@ export class PublishingService {
 			partWidth,
 			previewUrl,
 			suggestedParts,
+			suggestedSize,
 			targetHeight,
 			targetWidth,
 		};
@@ -3641,7 +3687,8 @@ export class PublishingService {
 					OPTIONAL_READ,
 				);
 			} catch (err) {
-				problems.push(`iPhone Duo: ${extractAscError(err)}`);
+				if (!isDuoNotOffered(err))
+					problems.push(`iPhone Duo: ${extractAscError(err)}`);
 			}
 		}
 		const noteUnprocessed = (device: string, usable: number, all: number) => {
@@ -3809,7 +3856,12 @@ export class PublishingService {
 		});
 		added.created.push({ id: screenshot.id, type: "appScreenshots" });
 		added.reserving = undefined;
-		await uploadAndCommitAsset(client, screenshot, file.buffer, "screenshot");
+		await uploadAndCommitAsset(
+			client,
+			screenshot,
+			file.buffer,
+			`screenshot ${file.fileName}`,
+		);
 	}
 
 	/** Empties a set of what a failed call added and passes its error on. */

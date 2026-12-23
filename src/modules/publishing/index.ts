@@ -8,7 +8,7 @@ import {
 	isAscOutage,
 	MAX_ASC_OUTAGES,
 } from "@/providers/app-store/asc-errors";
-import { buildError, errorData } from "@/utils/errors";
+import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
@@ -39,7 +39,13 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 	versionId: string,
 	copyFrom: string | undefined,
 	targetLocale: string,
-): Promise<T & { screenshotsCopied?: number; screenshotsCopyError?: boolean }> {
+): Promise<
+	T & {
+		screenshotsCopied?: number;
+		screenshotsCopyError?: boolean;
+		screenshotsCopyReason?: string;
+	}
+> {
 	if (!copyFrom) return result;
 	try {
 		const copyResult = await PublishingService.copyScreenshots(
@@ -51,10 +57,20 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 		return {
 			...result,
 			screenshotsCopied: copyResult.copied,
-			...(copyResult.error ? { screenshotsCopyError: true } : {}),
+			...(copyResult.error
+				? {
+						screenshotsCopyError: true,
+						screenshotsCopyReason: copyResult.error,
+					}
+				: {}),
 		};
-	} catch {
-		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
+	} catch (err) {
+		return {
+			...result,
+			screenshotsCopied: 0,
+			screenshotsCopyError: true,
+			screenshotsCopyReason: errorMessage(err),
+		};
 	}
 }
 
