@@ -10,10 +10,11 @@ import {
 import { seedTestApp, seedTestStore } from "@/test/test-helpers";
 import { db } from "@/utils/db";
 import { apiKeys, appTrackingConfig, listings } from "@/utils/db/schema";
+import { panelUrl } from "@/utils/panel-url";
 
 const ORIGIN = "http://localhost";
 const FAKE_ID = "00000000-0000-4000-8000-000000000000";
-const PANEL = "https://app.appboard.dev";
+const PANEL = panelUrl();
 
 /**
  * Everything a `drafts` key may change. A route that shows up here by accident
