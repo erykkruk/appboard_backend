@@ -73,6 +73,15 @@ describe("Google Play promo video", () => {
 		expect(listings[0].videoUrl).toBe("https://youtube.com/watch?v=existing");
 	});
 
+	it("reads a missing promo video as empty, so our copy loses it too", async () => {
+		const { client } = fakeClient({ ...EXISTING, video: undefined });
+
+		const [listing] =
+			await providerWith(client).fetchListings("com.example.app");
+
+		expect(listing.videoUrl).toBe("");
+	});
+
 	it("keeps the existing promo video when the draft has none", async () => {
 		const { client, updates } = fakeClient(EXISTING);
 

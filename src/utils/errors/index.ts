@@ -36,10 +36,17 @@ export function buildError(type: keyof typeof errors, data?: ErrorData): never {
 	throw status(error.status, { code: error.code, data });
 }
 
+/** The `data` that buildError() was called with, or nothing for other errors. */
+export function errorData(error: unknown): ErrorData {
+	const response = (error as { response?: { data?: ErrorData } } | null)
+		?.response;
+	return response?.data ?? {};
+}
+
 /**
  * Pull a human-readable message out of whatever was thrown. buildError() throws
  * an Elysia status object whose message lives in `.response.data.info`; native
- * errors use `.message`; everything else falls back to a JSON snapshot.
+ * errors use `.message`; everything else falls back to its type and key names.
  */
 export function errorMessage(error: unknown): string {
 	if (error instanceof Error && error.message) return error.message;
@@ -50,9 +57,7 @@ export function errorMessage(error: unknown): string {
 	if (response?.data?.info) return response.data.info;
 	if (response?.code) return response.code;
 	if (typeof err?.message === "string") return err.message;
-	try {
-		return JSON.stringify(error).slice(0, 500);
-	} catch {
-		return String(error);
-	}
+	// Names only: the values of an unknown object can be anything.
+	const keys = Object.keys(Object(error)).slice(0, 20).join(", ");
+	return `Unknown ${typeof error}${keys ? ` with ${keys}` : ""}`;
 }

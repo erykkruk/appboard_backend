@@ -1,11 +1,18 @@
-import { and, desc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, notInArray } from "drizzle-orm";
 import type { ApiClient, ApiResource } from "node-app-store-connect-api";
 import sharp from "sharp";
 import type { StoreType } from "@/config/const";
 import { AgeRatingService } from "@/modules/age-rating/age-rating.service";
 import { AssetsService } from "@/modules/assets/assets.service";
+import { sameText, stillHolds } from "@/modules/listings/draft-sync";
 import { ListingsService } from "@/modules/listings/listings.service";
+import {
+	moveUntouchedVersionDraft,
+	overrideListingDraft,
+	VERSION_LOC_FIELDS,
+} from "@/modules/listings/version-text";
 import { PrivacyDeclarationService } from "@/modules/privacy-declaration/privacy-declaration.service";
+import { resolveProviderForApp } from "@/modules/stores/provider-resolver";
 import { AppEventsService } from "@/modules/tracking/app-events.service";
 import { decryptCredentials } from "@/modules/vault/credentials";
 import { createProvider } from "@/providers";
@@ -16,8 +23,19 @@ import {
 	isEditableVersion,
 	versionState,
 } from "@/providers/app-store";
-import { extractAscError } from "@/providers/app-store/asc-errors";
-import { uploadAndCommitAsset } from "@/providers/app-store/asc-upload";
+import {
+	ASC_NOT_ANSWERING,
+	extractAscError,
+	isAscNotFound,
+	isAscOutage,
+	isAscUnconfirmed,
+	MAX_ASC_OUTAGES,
+} from "@/providers/app-store/asc-errors";
+import {
+	discardAll,
+	failAfterRollback,
+	uploadAndCommitAsset,
+} from "@/providers/app-store/asc-upload";
 import {
 	addDuoScreenshots,
 	copyDuoScreenshots,
@@ -27,11 +45,16 @@ import {
 	isDuoScreenshotId,
 	isDuoScreenshotSetId,
 	listDuoScreenshots,
+	OPTIONAL_READ,
 	removeAllDuoScreenshots,
 	removeDuoScreenshot,
 	reorderDuoScreenshots,
 } from "@/providers/app-store/asset-library";
 import { createAppStoreClient } from "@/providers/app-store/client";
+import {
+	readScreenshotSets,
+	type ScreenshotSet,
+} from "@/providers/app-store/screenshot-sets";
 import { isMockCredentials as isAppStoreMockCredentials } from "@/providers/app-store/types";
 import { sleep } from "@/utils/backoff";
 import { db } from "@/utils/db";
@@ -47,12 +70,21 @@ import {
 	subscriptionGroups,
 	versionLocalizations,
 } from "@/utils/db/schema";
-import { buildError, errorMessage } from "@/utils/errors";
+import { buildError, errorData, errorMessage } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
 
 const log = createLogger("publishing-service");
 
 const ASC_PLATFORM = "IOS";
+
+/** Stands in for the language in a publish result: a version has one copyright. */
+const COPYRIGHT_REF = "copyright";
+
+/** `error` says why the copy ended early: `copied` images are in the store. */
+interface CopyResult {
+	copied: number;
+	error?: string;
+}
 
 /** A review submission in any of these states blocks a new one. */
 const IN_PROGRESS_SUBMISSION_STATES = [
@@ -415,9 +447,34 @@ export interface PublishAllResult {
 	assets: { published: number };
 	listings: { published: number };
 	report: PublishReportItem[];
-	/** False when it was not asked for, and when a change was refused. */
+	/** False when it was not asked for, and when a change or the submission was refused. */
 	submittedForReview: boolean;
+	/** Why the submission failed. The changes in `report` are in the store all the same. */
+	submitError?: string;
 	versionLocalizations: { errors?: string[]; published: number };
+}
+
+function deliveryState(attributes: ApiResource["attributes"]): unknown {
+	return (attributes.assetDeliveryState as { state?: string } | undefined)
+		?.state;
+}
+
+/** What one call has added to a screenshot set, to be taken back when it fails. */
+interface AddedToSet {
+	created: { id: string; type: string }[];
+	/** The file whose reservation was requested and not confirmed yet. */
+	reserving?: { fileName: string; fileSize: number };
+}
+
+/** Runs a store request and passes a refusal on with Apple's reason. */
+async function storeCall<T>(work: () => Promise<T>): Promise<T> {
+	try {
+		return await work();
+	} catch (err) {
+		if (!(err instanceof Error)) throw err;
+		log.warn({ err }, "App Store Connect refused a screenshot change");
+		buildError("storeApiError", { info: extractAscError(err) });
+	}
 }
 
 export class PublishingService {
@@ -469,6 +526,22 @@ export class PublishingService {
 			const versionLocChanges =
 				await PublishingService.getDirtyVersionLocalizationChanges(appId);
 			listingChanges.push(...versionLocChanges);
+			const copyright = await PublishingService.unsentCopyright(appId);
+			if (copyright) {
+				listingChanges.push({
+					// The new text replaces the synced one, so the old one is unknown.
+					diffs: [
+						{
+							field: COPYRIGHT_REF,
+							newValue: copyright,
+							oldValue: null,
+							source: "version",
+						},
+					],
+					fields: [COPYRIGHT_REF],
+					language: COPYRIGHT_REF,
+				});
+			}
 		}
 
 		// Asset changes
@@ -524,6 +597,22 @@ export class PublishingService {
 			},
 			version,
 		};
+	}
+
+	private static async unsentCopyright(appId: string): Promise<string | null> {
+		const [version] = await db
+			.select({ copyright: appVersions.copyright })
+			.from(appVersions)
+			.where(
+				and(
+					eq(appVersions.appId, appId),
+					inArray(appVersions.state, EDITABLE_VERSION_STATES),
+					eq(appVersions.copyrightDirty, true),
+					ne(appVersions.copyright, ""),
+				),
+			)
+			.limit(1);
+		return version?.copyright ?? null;
 	}
 
 	static async getPushPreview(appId: string) {
@@ -670,6 +759,17 @@ export class PublishingService {
 				const versionString = (v.attributes.versionString as string) ?? "";
 				const copyright = (v.attributes.copyright as string) ?? "";
 				const isEditable = isEditableVersion(v);
+				const unsentCopyright = isEditable
+					? await db.$count(
+							appVersions,
+							and(
+								eq(appVersions.appId, appId),
+								eq(appVersions.externalId, v.id),
+								eq(appVersions.copyrightDirty, true),
+								notInArray(appVersions.copyright, ["", copyright ?? ""]),
+							),
+						)
+					: 0;
 
 				// Upsert app_versions
 				const [dbVersion] = await db
@@ -685,7 +785,9 @@ export class PublishingService {
 					})
 					.onConflictDoUpdate({
 						set: {
-							copyright,
+							...(unsentCopyright > 0
+								? {}
+								: { copyright, copyrightDirty: false }),
 							isEditable,
 							state,
 							syncedAt: now,
@@ -702,6 +804,15 @@ export class PublishingService {
 				const { data: versionLocs } = await readAll(
 					`appStoreVersions/${v.id}/appStoreVersionLocalizations`,
 				);
+				const remotesBefore = await db
+					.select()
+					.from(versionLocalizations)
+					.where(
+						and(
+							eq(versionLocalizations.versionId, dbVersion.id),
+							eq(versionLocalizations.source, "remote"),
+						),
+					);
 
 				const ascLocales: string[] = [];
 
@@ -711,7 +822,7 @@ export class PublishingService {
 					ascLocales.push(locale);
 					const infoLoc = infoLocByLang?.get(locale);
 
-					await db
+					const [remote] = await db
 						.insert(versionLocalizations)
 						.values({
 							appId,
@@ -719,35 +830,40 @@ export class PublishingService {
 							externalId: loc.id,
 							keywords: (attrs.keywords as string) ?? "",
 							language: locale,
-							marketingUrl: (attrs.marketingUrl as string) ?? undefined,
-							promotionalText: (attrs.promotionalText as string) ?? undefined,
+							marketingUrl: (attrs.marketingUrl as string) ?? "",
+							promotionalText: (attrs.promotionalText as string) ?? "",
 							source: "remote",
 							subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-							supportUrl: (attrs.supportUrl as string) ?? undefined,
+							supportUrl: (attrs.supportUrl as string) ?? "",
 							syncedAt: now,
 							title: (infoLoc?.attributes?.name as string) ?? "",
 							versionId: dbVersion.id,
-							whatsNew: (attrs.whatsNew as string) ?? undefined,
+							whatsNew: (attrs.whatsNew as string) ?? "",
 						})
 						.onConflictDoUpdate({
 							set: {
 								description: (attrs.description as string) ?? "",
 								externalId: loc.id,
 								keywords: (attrs.keywords as string) ?? "",
-								marketingUrl: (attrs.marketingUrl as string) ?? undefined,
-								promotionalText: (attrs.promotionalText as string) ?? undefined,
+								marketingUrl: (attrs.marketingUrl as string) ?? "",
+								promotionalText: (attrs.promotionalText as string) ?? "",
 								subtitle: (infoLoc?.attributes?.subtitle as string) ?? "",
-								supportUrl: (attrs.supportUrl as string) ?? undefined,
+								supportUrl: (attrs.supportUrl as string) ?? "",
 								syncedAt: now,
 								title: (infoLoc?.attributes?.name as string) ?? "",
-								whatsNew: (attrs.whatsNew as string) ?? undefined,
+								whatsNew: (attrs.whatsNew as string) ?? "",
 							},
 							target: [
 								versionLocalizations.versionId,
 								versionLocalizations.language,
 								versionLocalizations.source,
 							],
-						});
+						})
+						.returning();
+					await moveUntouchedVersionDraft(
+						remotesBefore.find((r) => r.language === locale),
+						remote,
+					);
 				}
 
 				// Remove localizations that no longer exist in ASC
@@ -940,10 +1056,11 @@ export class PublishingService {
 
 		const draftByLang = new Map(draftLocs.map((d) => [d.language, d]));
 
-		// Merge: draft over remote (same pattern as listings)
+		// Merge: unsent draft over remote. Once a draft is sent, the remote row
+		// is the newer text.
 		const localizations = remoteLocs.map((remote) => {
 			const draft = draftByLang.get(remote.language);
-			const merged = draft ?? remote;
+			const merged = draft?.isDirty ? draft : remote;
 			return {
 				description: merged.description ?? "",
 				isDirty: draft?.isDirty ?? false,
@@ -986,6 +1103,18 @@ export class PublishingService {
 				info: "Copyright is only available for App Store apps",
 			});
 		}
+
+		// The version page saves what it has just loaded: that is not an edit.
+		const unchanged = await db.$count(
+			appVersions,
+			and(
+				eq(appVersions.appId, appId),
+				eq(appVersions.externalId, versionId),
+				eq(appVersions.copyright, copyright),
+				eq(appVersions.copyrightDirty, false),
+			),
+		);
+		if (unchanged > 0) return { savedLocally: false, updated: true };
 
 		// Save locally first
 		await db
@@ -1409,22 +1538,38 @@ export class PublishingService {
 
 		if (!remoteLoc) buildError("notFound", { info: "Localization not found" });
 
-		// Build the draft data: start with remote values, overlay provided fields
+		// The editor saves one field at a time, so edits that were saved before
+		// and are not in the store yet stay in the draft.
+		const [unsentDraft] = await db
+			.select()
+			.from(versionLocalizations)
+			.where(
+				and(
+					eq(versionLocalizations.versionId, dbVersion.id),
+					eq(versionLocalizations.language, remoteLoc.language),
+					eq(versionLocalizations.source, "draft"),
+					eq(versionLocalizations.isDirty, true),
+				),
+			)
+			.limit(1);
+		const base = unsentDraft ?? remoteLoc;
+
+		// Build the draft data: start with the base values, overlay provided fields
 		const draftValues = {
 			appId,
-			description: data.description ?? remoteLoc.description,
+			description: data.description ?? base.description,
 			externalId: localizationId,
 			isDirty: true,
-			keywords: data.keywords ?? remoteLoc.keywords,
+			keywords: data.keywords ?? base.keywords,
 			language: remoteLoc.language,
-			marketingUrl: data.marketingUrl ?? remoteLoc.marketingUrl,
-			promotionalText: data.promotionalText ?? remoteLoc.promotionalText,
+			marketingUrl: data.marketingUrl ?? base.marketingUrl,
+			promotionalText: data.promotionalText ?? base.promotionalText,
 			source: "draft" as const,
-			subtitle: data.subtitle ?? remoteLoc.subtitle,
-			supportUrl: data.supportUrl ?? remoteLoc.supportUrl,
-			title: data.title ?? remoteLoc.title,
+			subtitle: data.subtitle ?? base.subtitle,
+			supportUrl: data.supportUrl ?? base.supportUrl,
+			title: data.title ?? base.title,
 			versionId: dbVersion.id,
-			whatsNew: data.whatsNew ?? remoteLoc.whatsNew,
+			whatsNew: data.whatsNew ?? base.whatsNew,
 		};
 
 		// Upsert draft
@@ -1449,6 +1594,18 @@ export class PublishingService {
 					versionLocalizations.source,
 				],
 			});
+
+		if (dbVersion.isEditable) {
+			const edited: Partial<
+				Record<(typeof VERSION_LOC_FIELDS)[number], string>
+			> = {};
+			for (const field of VERSION_LOC_FIELDS) {
+				const value = data[field];
+				if (value !== undefined && !sameText(value, base[field]))
+					edited[field] = value;
+			}
+			await overrideListingDraft(appId, remoteLoc.language, edited);
+		}
 
 		log.info(
 			{ appId, fields: Object.keys(data), localizationId, savedLocally: true },
@@ -1494,7 +1651,8 @@ export class PublishingService {
 				),
 			);
 
-		if (dirtyDrafts.length === 0) {
+		const copyrightUnsent = dbVersion.copyrightDirty && !!dbVersion.copyright;
+		if (dirtyDrafts.length === 0 && !copyrightUnsent) {
 			return { published: 0 };
 		}
 
@@ -1504,20 +1662,25 @@ export class PublishingService {
 				app.store.credentials,
 				app.store.workspaceId,
 			) as Record<string, string>;
-		} catch {
+		} catch (err) {
+			// A locked vault has its own answer, which asks for the passphrase.
+			if (!(err instanceof Error)) throw err;
 			buildError("badRequest", { info: "Invalid App Store credentials" });
 		}
 
-		let client: Awaited<ReturnType<typeof createAppStoreClient>>;
+		// The demo connection has no store behind it: every text is taken as is.
+		let client: Awaited<ReturnType<typeof createAppStoreClient>> | null = null;
 		try {
-			client = await createAppStoreClient(credentials);
+			if (!isAppStoreMockCredentials(credentials))
+				client = await createAppStoreClient(credentials);
 		} catch (err) {
 			log.warn({ appId, err }, "Could not connect to ASC for publish");
+			const refs = dirtyDrafts.map((draft) => draft.language);
+			if (copyrightUnsent) refs.push(COPYRIGHT_REF);
 			return {
 				error: "store_unavailable",
-				errors: dirtyDrafts.map(
-					(draft) =>
-						`${draft.language}: App Store Connect could not be reached`,
+				errors: refs.map(
+					(ref) => `${ref}: the App Store Connect API key could not be used`,
 				),
 				published: 0,
 				savedLocally: true,
@@ -1525,6 +1688,7 @@ export class PublishingService {
 		}
 
 		let published = 0;
+		let outages = 0;
 		const errors: string[] = [];
 
 		const remotes = await db
@@ -1537,6 +1701,14 @@ export class PublishingService {
 				),
 			);
 
+		// The listing belongs to the version being prepared, not to one on sale.
+		const listingDrafts = dbVersion.isEditable
+			? await db
+					.select()
+					.from(listings)
+					.where(and(eq(listings.appId, appId), eq(listings.source, "draft")))
+			: [];
+
 		for (const draft of dirtyDrafts) {
 			if (!draft.externalId) {
 				errors.push(
@@ -1544,25 +1716,29 @@ export class PublishingService {
 				);
 				continue;
 			}
+			if (outages >= MAX_ASC_OUTAGES) {
+				errors.push(`${draft.language}: ${ASC_NOT_ANSWERING}`);
+				continue;
+			}
 			const remote = remotes.find((r) => r.language === draft.language);
 			let titleRefusal: string | null = null;
+			let titleOutage = false;
+			// A write is not repeated after a server error, so one alone does not
+			// say that App Store Connect is down.
+			let writing = true;
 
 			try {
-				// Push version localization fields
+				// Push version localization fields. A draft carries a copy of every
+				// field, so send only those it changes.
 				const versionLocAttrs: Record<string, string> = {};
-				if (draft.description != null)
-					versionLocAttrs.description = draft.description;
-				if (draft.keywords != null) versionLocAttrs.keywords = draft.keywords;
-				if (draft.whatsNew != null) versionLocAttrs.whatsNew = draft.whatsNew;
-				if (draft.promotionalText != null)
-					versionLocAttrs.promotionalText = draft.promotionalText;
-				if (draft.marketingUrl != null)
-					versionLocAttrs.marketingUrl = draft.marketingUrl;
-				if (draft.supportUrl != null)
-					versionLocAttrs.supportUrl = draft.supportUrl;
+				for (const field of PublishingService.VERSION_TEXT_FIELDS) {
+					const value = draft[field];
+					if (value != null && !sameText(value, remote?.[field]))
+						versionLocAttrs[field] = value;
+				}
 
 				if (Object.keys(versionLocAttrs).length > 0) {
-					await client.update(
+					await client?.update(
 						{
 							id: draft.externalId,
 							type: "appStoreVersionLocalizations",
@@ -1571,17 +1747,22 @@ export class PublishingService {
 					);
 				}
 
-				// Push title/subtitle via appInfoLocalizations. Only when this draft
-				// changes them: they are shared with everything else that edits the
-				// app info, and a draft always carries a copy of both.
+				// Push title/subtitle via appInfoLocalizations: they are shared with
+				// everything else that edits the app info.
 				const infoAttrs: Record<string, string> = {};
-				if (draft.title != null && draft.title !== remote?.title)
+				if (draft.title != null && !sameText(draft.title, remote?.title))
 					infoAttrs.name = draft.title;
-				if (draft.subtitle != null && draft.subtitle !== remote?.subtitle)
+				if (
+					draft.subtitle != null &&
+					!sameText(draft.subtitle, remote?.subtitle)
+				)
 					infoAttrs.subtitle = draft.subtitle;
 
-				if (Object.keys(infoAttrs).length > 0) {
+				if (client && Object.keys(infoAttrs).length > 0) {
+					titleRefusal =
+						"Could not find appInfoLocalization for title/subtitle";
 					try {
+						writing = false;
 						const { data: versionLoc } = await client.read(
 							`appStoreVersionLocalizations/${draft.externalId}`,
 						);
@@ -1602,6 +1783,7 @@ export class PublishingService {
 									(l) => l.attributes.locale === locale,
 								);
 								if (infoLoc) {
+									writing = true;
 									await client.update(
 										{
 											id: infoLoc.id,
@@ -1609,13 +1791,14 @@ export class PublishingService {
 										},
 										{ attributes: infoAttrs },
 									);
-								} else {
-									titleRefusal =
-										"Could not find appInfoLocalization for title/subtitle";
+									titleRefusal = null;
 								}
 							}
 						}
 					} catch (err) {
+						titleOutage =
+							isAscOutage(err, { write: writing }) &&
+							Object.keys(versionLocAttrs).length === 0;
 						titleRefusal = extractAscError(err);
 						log.warn(
 							{ appId, detail: titleRefusal, err, language: draft.language },
@@ -1623,6 +1806,8 @@ export class PublishingService {
 						);
 					}
 				}
+
+				outages = titleOutage ? outages + 1 : 0;
 
 				// Update remote copy with the values the store accepted
 				await db
@@ -1647,6 +1832,20 @@ export class PublishingService {
 						),
 					);
 
+				if (dbVersion.isEditable) {
+					await ListingsService.saveSentVersionText(
+						appId,
+						draft.language,
+						{
+							...versionLocAttrs,
+							...(titleRefusal === null
+								? { subtitle: infoAttrs.subtitle, title: infoAttrs.name }
+								: {}),
+						},
+						listingDrafts.find((l) => l.language === draft.language),
+					);
+				}
+
 				if (titleRefusal !== null) {
 					errors.push(`${draft.language}: title/subtitle: ${titleRefusal}`);
 					continue;
@@ -1656,10 +1855,16 @@ export class PublishingService {
 				await db
 					.update(versionLocalizations)
 					.set({ isDirty: false })
-					.where(eq(versionLocalizations.id, draft.id));
+					.where(
+						and(
+							eq(versionLocalizations.id, draft.id),
+							stillHolds(versionLocalizations, VERSION_LOC_FIELDS, draft),
+						),
+					);
 
 				published++;
 			} catch (err) {
+				outages = isAscOutage(err, { write: true }) ? outages + 1 : 0;
 				const detail = extractAscError(err);
 				log.error(
 					{ appId, detail, err, language: draft.language },
@@ -1670,19 +1875,27 @@ export class PublishingService {
 		}
 
 		// Also push dirty copyright if needed
-		if (dbVersion.copyrightDirty && dbVersion.copyright) {
+		if (copyrightUnsent && outages >= MAX_ASC_OUTAGES) {
+			errors.push(`${COPYRIGHT_REF}: ${ASC_NOT_ANSWERING}`);
+		} else if (copyrightUnsent) {
 			try {
-				await client.update(
+				await client?.update(
 					{ id: versionId, type: "appStoreVersions" },
 					{ attributes: { copyright: dbVersion.copyright } },
 				);
 				await db
 					.update(appVersions)
 					.set({ copyrightDirty: false })
-					.where(eq(appVersions.id, dbVersion.id));
+					.where(
+						and(
+							eq(appVersions.id, dbVersion.id),
+							stillHolds(appVersions, ["copyright"], dbVersion),
+						),
+					);
+				published++;
 			} catch (err) {
 				log.warn({ appId, err }, "Failed to push copyright to ASC");
-				errors.push(`copyright: ${extractAscError(err)}`);
+				errors.push(`${COPYRIGHT_REF}: ${extractAscError(err)}`);
 			}
 		}
 
@@ -1697,10 +1910,8 @@ export class PublishingService {
 		};
 	}
 
-	// Version-localization fields the editor writes and the push sends to ASC.
-	private static readonly VERSION_LOC_FIELDS = [
-		"title",
-		"subtitle",
+	// Version-localization fields that are part of the version itself.
+	private static readonly VERSION_TEXT_FIELDS = [
 		"keywords",
 		"description",
 		"promotionalText",
@@ -1712,7 +1923,9 @@ export class PublishingService {
 	/**
 	 * Summarize dirty App Store version-localization drafts as listing changes
 	 * (`{ language, fields, diffs }`) so the overview/push-preview surfaces them
-	 * the same way as Google Play listing edits.
+	 * the same way as Google Play listing edits. Only versions that can still be
+	 * edited: the store takes no change to the others, so those drafts are not
+	 * pending.
 	 */
 	static async getDirtyVersionLocalizationChanges(appId: string) {
 		const rows = await db
@@ -1722,7 +1935,12 @@ export class PublishingService {
 				appVersions,
 				eq(versionLocalizations.versionId, appVersions.id),
 			)
-			.where(eq(appVersions.appId, appId));
+			.where(
+				and(
+					eq(appVersions.appId, appId),
+					inArray(appVersions.state, EDITABLE_VERSION_STATES),
+				),
+			);
 
 		const byVersionLang = new Map<
 			string,
@@ -1743,16 +1961,13 @@ export class PublishingService {
 			if (vl.source !== "draft" || !vl.isDirty) continue;
 			const remote = byVersionLang.get(`${vl.versionId}:${vl.language}:remote`);
 			const diffs: PendingTextDiff[] = [];
-			for (const field of PublishingService.VERSION_LOC_FIELDS) {
-				const draftVal = vl[field] ?? null;
-				const remoteVal = remote?.[field] ?? null;
-				// Same rule as ListingsService.getDraftDiffs: an empty text and one
-				// the store never had look the same to a person.
-				if (draftVal === null || draftVal === (remoteVal ?? "")) continue;
+			for (const field of VERSION_LOC_FIELDS) {
+				const draftVal = vl[field];
+				if (draftVal === null || sameText(draftVal, remote?.[field])) continue;
 				diffs.push({
 					field,
 					newValue: draftVal,
-					oldValue: remoteVal,
+					oldValue: remote?.[field] ?? null,
 					source: "version",
 				});
 			}
@@ -1768,33 +1983,38 @@ export class PublishingService {
 	}
 
 	/**
-	 * Push EVERY dirty version localization across all of the app's versions to
-	 * App Store Connect. Used by the "Push to App Store" flow so a user's version
-	 * edits actually reach ASC (the `listings`-table publish path only covers
-	 * Google Play). Returns the aggregate published count + any errors.
+	 * Push every text change of the app to App Store Connect: the listing drafts
+	 * and the drafts of each version that can still be edited. Used by the "Push
+	 * to App Store" flow, whose preview lists both. Returns the aggregate
+	 * published count + any errors.
 	 */
 	static async publishAllDirtyLocalizations(appId: string) {
-		const dirtyVersions = await db
-			.selectDistinct({ externalId: appVersions.externalId })
-			.from(versionLocalizations)
-			.innerJoin(
-				appVersions,
-				eq(versionLocalizations.versionId, appVersions.id),
-			)
-			.where(
-				and(
-					eq(appVersions.appId, appId),
-					eq(versionLocalizations.source, "draft"),
-					eq(versionLocalizations.isDirty, true),
-				),
-			);
-
-		if (dirtyVersions.length === 0) return { errors: [], published: 0 };
+		const app = await PublishingService.getAppWithStore(appId);
+		if (app.store.type !== "app_store") return { errors: [], published: 0 };
+		// A connection that cannot be used at all (a locked vault, no key) is
+		// answered with its own error, before anything is sent.
+		resolveProviderForApp(app);
 
 		let published = 0;
 		const errors: string[] = [];
-		for (const { externalId } of dirtyVersions) {
-			if (!externalId) continue;
+		try {
+			const result = await ListingsService.publishDrafts(appId);
+			published += result.published;
+			errors.push(...result.failures.map((f) => `${f.language}: ${f.error}`));
+		} catch (err) {
+			errors.push(errorMessage(err));
+		}
+
+		const editableVersions = await db
+			.select({ externalId: appVersions.externalId })
+			.from(appVersions)
+			.where(
+				and(
+					eq(appVersions.appId, appId),
+					inArray(appVersions.state, EDITABLE_VERSION_STATES),
+				),
+			);
+		for (const { externalId } of editableVersions) {
 			try {
 				const result = await PublishingService.publishVersionLocalizations(
 					appId,
@@ -1803,7 +2023,7 @@ export class PublishingService {
 				published += result.published ?? 0;
 				if ("errors" in result && result.errors) errors.push(...result.errors);
 			} catch (err) {
-				errors.push(err instanceof Error ? err.message : String(err));
+				errors.push(errorMessage(err));
 			}
 		}
 		return { errors, published };
@@ -2148,6 +2368,8 @@ export class PublishingService {
 			height: number | null;
 			language: string;
 			screenshotSetId: string;
+			/** Only for iPhone Duo: `FAILED` = Apple will never show it. */
+			state?: string | null;
 			url: string;
 			width: number | null;
 		}[] = [];
@@ -2157,23 +2379,17 @@ export class PublishingService {
 			const locale = loc.attributes.locale as string;
 
 			// Started next to the sets, so the second lookup adds no waiting time.
-			const duoLookup = PublishingService.readDuoScreenshots(client, loc.id);
+			// Once it failed, the other languages are not asked: each would wait
+			// through its own retries.
+			const duoLookup = unavailableDisplayTypes.has(IPHONE_DUO_DISPLAY_TYPE)
+				? null
+				: PublishingService.readDuoScreenshots(client, loc.id);
 
-			const { data: screenshotSets } = await readAll(
-				`appStoreVersionLocalizations/${loc.id}/appScreenshotSets`,
-			);
-
-			for (const set of (screenshotSets ?? []) as ApiResource[]) {
-				const displayType =
-					(set.attributes.screenshotDisplayType as string) ?? "";
-
+			for (const set of await readScreenshotSets(client, loc.id)) {
+				const { displayType } = set;
 				if (!IPHONE_DISPLAY_TYPES.has(displayType)) continue;
 
-				const { data: items } = await readAll(
-					`appScreenshotSets/${set.id}/appScreenshots`,
-				);
-
-				for (const item of (items ?? []) as ApiResource[]) {
+				for (const item of set.screenshots) {
 					const attrs = item.attributes;
 					const imageAsset = attrs.imageAsset as
 						| Record<string, unknown>
@@ -2215,6 +2431,7 @@ export class PublishingService {
 					height: duo.height,
 					language: locale,
 					screenshotSetId: duo.screenshotSetId,
+					state: duo.state,
 					url: duo.url,
 					width: duo.width,
 				});
@@ -2244,7 +2461,7 @@ export class PublishingService {
 		localizationId: string,
 	): Promise<DuoScreenshot[] | null> {
 		try {
-			return await listDuoScreenshots(client, localizationId);
+			return await listDuoScreenshots(client, localizationId, OPTIONAL_READ);
 		} catch (err) {
 			log.warn(
 				{ detail: extractAscError(err), localizationId },
@@ -2290,11 +2507,11 @@ export class PublishingService {
 		);
 		const client = await createAppStoreClient(credentials);
 
-		if (isDuoScreenshotId(screenshotId)) {
-			await removeDuoScreenshot(client, screenshotId);
-		} else {
-			await client.remove({ id: screenshotId, type: "appScreenshots" });
-		}
+		await storeCall(() =>
+			isDuoScreenshotId(screenshotId)
+				? removeDuoScreenshot(client, screenshotId)
+				: client.remove({ id: screenshotId, type: "appScreenshots" }),
+		);
 
 		log.info(
 			{ appId, screenshotId },
@@ -2860,6 +3077,7 @@ export class PublishingService {
 
 			const partWidth = Math.floor(imgWidth / parts);
 			const screenshotIds: string[] = [];
+			const addedAssets: typeof existingAssets = [];
 
 			for (let i = 0; i < parts; i++) {
 				const left = i * partWidth;
@@ -2891,25 +3109,19 @@ export class PublishingService {
 				);
 
 				screenshotIds.push(asset.externalId ?? asset.id);
+				addedAssets.push(asset);
 			}
 
 			// Reorder if insertAt specified
 			if (insertAt !== undefined && existingCount > 0) {
-				const existingIds = existingAssets
-					.sort((a, b) => a.sortOrder - b.sortOrder)
-					.map((a) => a.externalId ?? a.id);
-				const finalOrder = [
-					...existingIds.slice(0, insertAt),
-					...screenshotIds,
-					...existingIds.slice(insertAt),
-				];
-
-				const reorderItems = finalOrder.map((extId, idx) => {
-					const asset = existingAssets.find(
-						(a) => (a.externalId ?? a.id) === extId,
-					);
-					return { id: asset?.id ?? extId, sortOrder: idx };
-				});
+				const inOrder = existingAssets.sort(
+					(a, b) => a.sortOrder - b.sortOrder,
+				);
+				const reorderItems = [
+					...inOrder.slice(0, insertAt),
+					...addedAssets,
+					...inOrder.slice(insertAt),
+				].map((asset, idx) => ({ id: asset.id, sortOrder: idx }));
 				await AssetsService.reorder(reorderItems);
 			}
 
@@ -3015,43 +3227,58 @@ export class PublishingService {
 			parts,
 			target,
 		);
-		const screenshotIds: string[] = [];
+		const added: AddedToSet = { created: [] };
+		try {
+			for (const part of partFiles) {
+				await PublishingService.addToScreenshotSet(
+					client,
+					screenshotSet.id,
+					part,
+					added,
+				);
+			}
 
-		for (const part of partFiles) {
-			const screenshot = (await client.create({
-				attributes: {
-					fileName: part.fileName,
-					fileSize: part.buffer.length,
-				},
-				relationships: {
-					appScreenshotSet: screenshotSet,
-				},
-				type: "appScreenshots",
-			})) as unknown as ApiResource;
+			// If insertAt is specified, reorder to place new screenshots at the right
+			// position. Read again first: the set may have changed meanwhile.
+			if (insertAt !== undefined && insertAt < existingCount) {
+				const path = `appScreenshotSets/${screenshotSet.id}`;
+				const { data: current } = await client.readAll(
+					`${path}/appScreenshots`,
+				);
+				const own = new Set(added.created.map(({ id }) => id));
+				const others = (current ?? [])
+					.filter(({ id }) => !own.has(id))
+					.map(({ id }) => ({ id, type: "appScreenshots" }));
 
-			await uploadAndCommitAsset(client, screenshot, part.buffer, "screenshot");
-
-			screenshotIds.push(screenshot.id);
-		}
-
-		// If insertAt is specified, reorder to place new screenshots at the right position
-		if (insertAt !== undefined && existingCount > 0) {
-			const existingIds = ((existingScreenshots ?? []) as ApiResource[]).map(
-				(s) => s.id,
+				await client.postJson(
+					`${path}/relationships/appScreenshots`,
+					{
+						data: [
+							...others.slice(0, insertAt),
+							...added.created,
+							...others.slice(insertAt),
+						],
+					},
+					{ method: "PATCH" },
+				);
+			}
+		} catch (err) {
+			// All or nothing, or a second try would add the parts again.
+			log.error(
+				{ appId, displayType, err, language },
+				"Failed to split-upload screenshots to App Store Connect",
 			);
-			const finalOrder = [
-				...existingIds.slice(0, insertAt),
-				...screenshotIds,
-				...existingIds.slice(insertAt),
-			];
-
-			const url = `appScreenshotSets/${screenshotSet.id}/relationships/appScreenshots`;
-			await client.postJson(
-				url,
-				{ data: finalOrder.map((id) => ({ id, type: "appScreenshots" })) },
-				{ method: "PATCH" },
+			return storeCall(() =>
+				PublishingService.undoSetUpload(
+					client,
+					screenshotSet.id,
+					added,
+					((existingScreenshots ?? []) as ApiResource[]).map(({ id }) => id),
+					err,
+				),
 			);
 		}
+		const screenshotIds = added.created.map(({ id }) => id);
 
 		log.info(
 			{
@@ -3085,15 +3312,17 @@ export class PublishingService {
 		try {
 			const { remote: sourceRemote, draft: sourceDraft } =
 				await ListingsService.getByLanguage(appId, sourceLanguage);
-			const source = sourceDraft ?? sourceRemote;
+			const source = sourceDraft?.isDirty
+				? sourceDraft
+				: (sourceRemote ?? sourceDraft);
 			if (source) {
 				await ListingsService.updateDraft(appId, targetLanguage, {
 					fullDesc: source.fullDesc ?? undefined,
 					keywords: source.keywords ?? undefined,
-					promoText: source.promoText ?? undefined,
+					promoText: source.promoText || undefined,
 					shortDesc: source.shortDesc ?? undefined,
 					title: source.title ?? undefined,
-					whatsNew: source.whatsNew ?? undefined,
+					whatsNew: source.whatsNew || undefined,
 				});
 			}
 		} catch (err) {
@@ -3127,7 +3356,13 @@ export class PublishingService {
 				.where(eq(versionLocalizations.versionId, dbVersion.id));
 
 			const pick = (language: string, source: "draft" | "remote") =>
-				versionLocs.find((l) => l.language === language && l.source === source);
+				versionLocs.find(
+					(l) =>
+						l.language === language &&
+						l.source === source &&
+						// A draft that was sent is as old as that publish.
+						(source === "remote" || l.isDirty),
+				);
 
 			const sourceLoc =
 				pick(sourceLanguage, "draft") ?? pick(sourceLanguage, "remote");
@@ -3141,10 +3376,10 @@ export class PublishingService {
 					{
 						description: sourceLoc.description ?? undefined,
 						keywords: sourceLoc.keywords ?? undefined,
-						promotionalText: sourceLoc.promotionalText ?? undefined,
+						promotionalText: sourceLoc.promotionalText || undefined,
 						subtitle: sourceLoc.subtitle ?? undefined,
 						title: sourceLoc.title ?? undefined,
-						whatsNew: sourceLoc.whatsNew ?? undefined,
+						whatsNew: sourceLoc.whatsNew || undefined,
 					},
 				);
 			}
@@ -3163,7 +3398,7 @@ export class PublishingService {
 		targetLanguage: string,
 		displayType?: string,
 		copyLocalizations = false,
-	) {
+	): Promise<CopyResult> {
 		const app = await PublishingService.getAppWithStore(appId);
 
 		if (copyLocalizations) {
@@ -3175,7 +3410,6 @@ export class PublishingService {
 				targetLanguage,
 			);
 		}
-
 		if (app.store.type !== "app_store") {
 			// Google Play: download source screenshots from URLs, re-upload to target language
 			const conditions = [
@@ -3330,18 +3564,14 @@ export class PublishingService {
 			});
 		}
 
-		// Get source screenshot sets
-		const { data: sourceSets } = await client.readAll(
-			`appStoreVersionLocalizations/${sourceLoc.id}/appScreenshotSets`,
-		);
-		const allSourceSets = (sourceSets ?? []) as ApiResource[];
-
-		// Filter by displayType if specified
+		const sourceSets = await readScreenshotSets(client, sourceLoc.id);
 		const setsToProcess = displayType
-			? allSourceSets.filter(
-					(s) => s.attributes.screenshotDisplayType === displayType,
-				)
-			: allSourceSets;
+			? sourceSets.filter((set) => set.displayType === displayType)
+			: sourceSets;
+
+		// What was not copied is part of the answer: a language that looks complete
+		// is not looked at again.
+		const problems: string[] = [];
 
 		// Duo screenshots are not in any set. When the caller asked for Duo alone a
 		// failed read is an error; for "every device" it must not stop the rest.
@@ -3349,193 +3579,276 @@ export class PublishingService {
 		if (displayType === IPHONE_DUO_DISPLAY_TYPE) {
 			duoSource = await listDuoScreenshots(client, sourceLoc.id);
 		} else if (!displayType) {
-			duoSource =
-				(await PublishingService.readDuoScreenshots(client, sourceLoc.id)) ??
-				[];
+			try {
+				duoSource = await listDuoScreenshots(
+					client,
+					sourceLoc.id,
+					OPTIONAL_READ,
+				);
+			} catch (err) {
+				problems.push(`iPhone Duo: ${extractAscError(err)}`);
+			}
 		}
+		const noteUnprocessed = (device: string, usable: number, all: number) => {
+			if (usable < all)
+				problems.push(
+					`${device}: Apple could not process ${all - usable} of ${all} screenshots`,
+				);
+		};
+		const duoUsable = duoSource.filter(({ state }) => state !== "FAILED");
+		noteUnprocessed("iPhone Duo", duoUsable.length, duoSource.length);
 
-		if (setsToProcess.length === 0 && duoSource.length === 0) {
+		if (
+			setsToProcess.length === 0 &&
+			duoUsable.length === 0 &&
+			problems.length === 0
+		) {
 			buildError("badRequest", {
 				info: `No screenshots found for source language "${sourceLanguage}"`,
 			});
 		}
 
-		// Check target doesn't already have screenshots for the same display types
-		const { data: targetSets } = await client.readAll(
-			`appStoreVersionLocalizations/${targetLoc.id}/appScreenshotSets`,
-		);
-		const targetDisplayTypes = new Set(
-			((targetSets ?? []) as ApiResource[]).map(
-				(s) => s.attributes.screenshotDisplayType as string,
-			),
-		);
+		const targetSets = await readScreenshotSets(client, targetLoc.id);
 
 		let copied = 0;
+		let unavailable = false;
 
 		for (const sourceSet of setsToProcess) {
-			const dt = sourceSet.attributes.screenshotDisplayType as string;
+			if (sourceSet.screenshots.length === 0) continue;
+			const device =
+				DISPLAY_TYPE_NAMES[sourceSet.displayType] ?? sourceSet.displayType;
 
-			// Get source screenshots
-			const { data: sourceScreenshots } = await client.readAll(
-				`appScreenshotSets/${sourceSet.id}/appScreenshots`,
+			const targetSet = targetSets.find(
+				(set) => set.displayType === sourceSet.displayType,
 			);
-			const screenshots = (sourceScreenshots ?? []) as ApiResource[];
-
-			if (screenshots.length === 0) continue;
-
-			// Find or create target screenshot set
-			let targetSet: ApiResource;
-			if (targetDisplayTypes.has(dt)) {
-				const existing = ((targetSets ?? []) as ApiResource[]).find(
-					(s) => s.attributes.screenshotDisplayType === dt,
+			if (targetSet?.screenshots.length) {
+				log.warn(
+					{ appId, displayType: sourceSet.displayType, targetLanguage },
+					"Target already has screenshots for this display type, skipping",
 				);
-				if (!existing) continue;
-
-				// Check if target set already has screenshots
-				const { data: existingTargetScreenshots } = await client.readAll(
-					`appScreenshotSets/${existing.id}/appScreenshots`,
-				);
-				if (((existingTargetScreenshots ?? []) as ApiResource[]).length > 0) {
-					log.warn(
-						{ appId, displayType: dt, targetLanguage },
-						"Target already has screenshots for this display type, skipping",
-					);
-					continue;
-				}
-				targetSet = existing;
-			} else {
-				targetSet = (await client.create({
-					attributes: { screenshotDisplayType: dt },
-					relationships: {
-						appStoreVersionLocalization: targetLoc,
-					},
-					type: "appScreenshotSets",
-				})) as unknown as ApiResource;
+				continue;
+			}
+			if (unavailable) {
+				problems.push(`${device}: ${ASC_NOT_ANSWERING}`);
+				continue;
 			}
 
-			// Copy each screenshot: download from URL → re-upload
-			for (const screenshot of screenshots) {
-				const attrs = screenshot.attributes;
-				const imageAsset = attrs.imageAsset as
-					| Record<string, unknown>
-					| undefined;
+			const screenshots = sourceSet.screenshots.filter(
+				({ attributes }) => deliveryState(attributes) !== "FAILED",
+			);
+			noteUnprocessed(device, screenshots.length, sourceSet.screenshots.length);
+			if (screenshots.length === 0) continue;
 
-				if (!imageAsset?.templateUrl) continue;
-
-				const url = (imageAsset.templateUrl as string)
-					.replace("{w}", String(imageAsset.width ?? 0))
-					.replace("{h}", String(imageAsset.height ?? 0))
-					.replace("{f}", "png");
-
-				// Validate URL scheme to prevent SSRF
-				let parsedUrl: URL;
-				try {
-					parsedUrl = new URL(url);
-				} catch {
-					log.warn(
-						{ screenshotId: screenshot.id, url },
-						"Invalid screenshot URL, skipping",
-					);
-					continue;
-				}
-				if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-					log.warn(
-						{
-							protocol: parsedUrl.protocol,
-							screenshotId: screenshot.id,
-						},
-						"Blocked non-HTTP(S) screenshot URL, skipping",
-					);
-					continue;
-				}
-
-				// Download the screenshot image with timeout and size limit
-				let response: Response;
-				try {
-					response = await fetch(url, {
-						signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-					});
-				} catch (err) {
-					log.warn(
-						{
-							error: err instanceof Error ? err.message : String(err),
-							screenshotId: screenshot.id,
-							url,
-						},
-						"Failed to fetch source screenshot (timeout or network error), skipping",
-					);
-					continue;
-				}
-				if (!response.ok) {
-					log.warn(
-						{ screenshotId: screenshot.id, status: response.status, url },
-						"Failed to download source screenshot, skipping",
-					);
-					continue;
-				}
-
-				const contentLength = Number(
-					response.headers.get("content-length") ?? 0,
-				);
-				if (contentLength > MAX_DOWNLOAD_SIZE) {
-					log.warn(
-						{
-							contentLength,
-							maxSize: MAX_DOWNLOAD_SIZE,
-							screenshotId: screenshot.id,
-						},
-						"Source screenshot exceeds size limit, skipping",
-					);
-					continue;
-				}
-
-				const imageBuffer = Buffer.from(await response.arrayBuffer());
-				if (imageBuffer.length > MAX_DOWNLOAD_SIZE) {
-					log.warn(
-						{
-							actualSize: imageBuffer.length,
-							maxSize: MAX_DOWNLOAD_SIZE,
-							screenshotId: screenshot.id,
-						},
-						"Downloaded screenshot exceeds size limit, skipping",
-					);
-					continue;
-				}
-				const fileName = (attrs.fileName as string) ?? "screenshot.png";
-
-				// Create and upload to target
-				const newScreenshot = (await client.create({
-					attributes: {
-						fileName,
-						fileSize: imageBuffer.length,
-					},
-					relationships: {
-						appScreenshotSet: targetSet,
-					},
-					type: "appScreenshots",
-				})) as unknown as ApiResource;
-
-				await uploadAndCommitAsset(
+			try {
+				copied += await PublishingService.copyScreenshotSet(
 					client,
-					newScreenshot,
-					imageBuffer,
-					"screenshot",
+					{ ...sourceSet, screenshots },
+					targetSet,
+					targetLoc,
 				);
-
-				copied++;
+			} catch (err) {
+				const detail = extractAscError(err);
+				log.warn(
+					{ appId, detail, displayType: sourceSet.displayType, targetLanguage },
+					"Could not copy a screenshot set",
+				);
+				problems.push(`${device}: ${detail}`);
+				// All of these are writes: a server error is about this set only.
+				unavailable =
+					isAscOutage(err, { write: true }) || !!errorData(err).unavailable;
 			}
 		}
 
-		if (duoSource.length > 0) {
-			copied += await copyDuoScreenshots(client, duoSource, targetLoc.id);
+		if (duoUsable.length > 0 && unavailable) {
+			problems.push(`iPhone Duo: ${ASC_NOT_ANSWERING}`);
+		} else if (duoUsable.length > 0) {
+			try {
+				copied += await copyDuoScreenshots(client, duoUsable, targetLoc.id);
+			} catch (err) {
+				problems.push(`iPhone Duo: ${extractAscError(err)}`);
+				unavailable =
+					isAscOutage(err, { write: true }) || !!errorData(err).unavailable;
+			}
 		}
 
 		log.info(
-			{ appId, copied, sourceLanguage, targetLanguage },
+			{ appId, copied, problems, sourceLanguage, targetLanguage },
 			"Copied screenshots between languages",
 		);
 
-		return { copied };
+		const error = problems.join("; ");
+		if (error && copied === 0) {
+			buildError("storeApiError", { info: error, unavailable });
+		}
+		return error ? { copied, error } : { copied };
+	}
+
+	/**
+	 * Copies one screenshot set, all or nothing: a target that is not empty is
+	 * skipped by the next copy, so half a set would stay half a set.
+	 */
+	private static async copyScreenshotSet(
+		client: ApiClient,
+		source: ScreenshotSet,
+		emptyTarget: ScreenshotSet | undefined,
+		targetLoc: ApiResource,
+	): Promise<number> {
+		// One without an image stops the copy before anything is written.
+		const files = source.screenshots.map((screenshot) => ({
+			fileName: (screenshot.attributes.fileName as string) ?? "screenshot.png",
+			url: PublishingService.screenshotUrl(screenshot),
+		}));
+		const targetSetId =
+			emptyTarget?.id ??
+			(
+				await client.create({
+					attributes: { screenshotDisplayType: source.displayType },
+					relationships: { appStoreVersionLocalization: targetLoc },
+					type: "appScreenshotSets",
+				})
+			).id;
+
+		const added: AddedToSet = { created: [] };
+		try {
+			for (const { fileName, url } of files) {
+				const buffer = await PublishingService.downloadScreenshot(
+					url,
+					fileName,
+				);
+				await PublishingService.addToScreenshotSet(
+					client,
+					targetSetId,
+					{ buffer, fileName },
+					added,
+				);
+			}
+		} catch (err) {
+			await PublishingService.undoSetUpload(
+				client,
+				targetSetId,
+				added,
+				[],
+				err,
+			);
+		}
+		return added.created.length;
+	}
+
+	private static async addToScreenshotSet(
+		client: ApiClient,
+		screenshotSetId: string,
+		file: { buffer: Buffer; fileName: string },
+		added: AddedToSet,
+	): Promise<void> {
+		const attributes = {
+			fileName: file.fileName,
+			fileSize: file.buffer.length,
+		};
+		added.reserving = attributes;
+		const screenshot = await client.create({
+			attributes,
+			relationships: {
+				appScreenshotSet: { id: screenshotSetId, type: "appScreenshotSets" },
+			},
+			type: "appScreenshots",
+		});
+		added.created.push({ id: screenshot.id, type: "appScreenshots" });
+		added.reserving = undefined;
+		await uploadAndCommitAsset(client, screenshot, file.buffer, "screenshot");
+	}
+
+	/** Empties a set of what a failed call added and passes its error on. */
+	private static async undoSetUpload(
+		client: ApiClient,
+		screenshotSetId: string,
+		{ created, reserving }: AddedToSet,
+		before: string[],
+		err: unknown,
+	): Promise<never> {
+		const own = [...created];
+		let unsure = 0;
+		if (reserving && isAscUnconfirmed(err)) {
+			// Apple may have made the reservation and only failed to say so. It has
+			// no file yet, so it is nobody's finished screenshot.
+			const known = new Set([...before, ...created.map(({ id }) => id)]);
+			try {
+				const { data } = await client.readAll(
+					`appScreenshotSets/${screenshotSetId}/appScreenshots`,
+				);
+				const found = ((data ?? []) as ApiResource[]).filter(
+					({ attributes, id }) =>
+						!known.has(id) &&
+						attributes.fileName === reserving.fileName &&
+						attributes.fileSize === reserving.fileSize &&
+						deliveryState(attributes) === "AWAITING_UPLOAD",
+				);
+				// With more than one, another call is uploading the same file.
+				if (found.length === 1)
+					own.push({ id: found[0].id, type: "appScreenshots" });
+				else unsure = found.length > 1 ? 1 : 0;
+			} catch {
+				unsure = 1;
+			}
+		}
+		const left = await discardAll(client, own, "screenshot");
+		return failAfterRollback(err, left.length + unsure);
+	}
+
+	private static failDownload(fileName: string, reason: string): never {
+		log.warn({ fileName, reason }, "Screenshot download");
+		throw new Error(`${fileName} could not be downloaded: ${reason}`);
+	}
+
+	/** Where the image of a store screenshot is, in full size. */
+	private static screenshotUrl(screenshot: ApiResource): string {
+		const { fileName = "a screenshot", imageAsset } = screenshot.attributes as {
+			fileName?: string;
+			imageAsset?: { height?: number; templateUrl?: string; width?: number };
+		};
+		if (!imageAsset?.templateUrl) {
+			return PublishingService.failDownload(
+				fileName,
+				"App Store Connect has no image for it yet",
+			);
+		}
+		const url = imageAsset.templateUrl
+			.replace("{w}", String(imageAsset.width ?? 0))
+			.replace("{h}", String(imageAsset.height ?? 0))
+			.replace("{f}", "png");
+
+		// Validate URL scheme to prevent SSRF
+		if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) {
+			return PublishingService.failDownload(
+				fileName,
+				"its address is not valid",
+			);
+		}
+		return url;
+	}
+
+	private static async downloadScreenshot(
+		url: string,
+		fileName: string,
+	): Promise<Buffer> {
+		const fail = (reason: string) =>
+			PublishingService.failDownload(fileName, reason);
+
+		// Download the screenshot image with timeout and size limit
+		let response: Response;
+		try {
+			response = await fetch(url, {
+				signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+			});
+		} catch (err) {
+			return fail(err instanceof Error ? err.message : String(err));
+		}
+		if (!response.ok) return fail(`status ${response.status}`);
+
+		const tooBig = `it is larger than ${MAX_DOWNLOAD_SIZE / 1024 / 1024} MB`;
+		if (Number(response.headers.get("content-length") ?? 0) > MAX_DOWNLOAD_SIZE)
+			return fail(tooBig);
+		const buffer = Buffer.from(await response.arrayBuffer());
+		return buffer.length > MAX_DOWNLOAD_SIZE ? fail(tooBig) : buffer;
 	}
 
 	static async reorderScreenshots(
@@ -3589,7 +3902,9 @@ export class PublishingService {
 		const client = await createAppStoreClient(credentials);
 
 		if (isDuoScreenshotSetId(screenshotSetId)) {
-			await reorderDuoScreenshots(client, screenshotSetId, screenshotIds);
+			await storeCall(() =>
+				reorderDuoScreenshots(client, screenshotSetId, screenshotIds),
+			);
 		} else {
 			// PATCH relationships endpoint to reorder
 			const url = `appScreenshotSets/${screenshotSetId}/relationships/appScreenshots`;
@@ -3600,7 +3915,7 @@ export class PublishingService {
 				})),
 			};
 
-			await client.postJson(url, body, { method: "PATCH" });
+			await storeCall(() => client.postJson(url, body, { method: "PATCH" }));
 		}
 
 		log.info(
@@ -3661,15 +3976,24 @@ export class PublishingService {
 
 		let deleted = 0;
 		if (isDuoScreenshotSetId(screenshotSetId)) {
-			deleted = await removeAllDuoScreenshots(client, screenshotSetId);
-		} else {
-			const { data: items } = await client.readAll(
-				`appScreenshotSets/${screenshotSetId}/appScreenshots`,
+			deleted = await storeCall(() =>
+				removeAllDuoScreenshots(client, screenshotSetId),
 			);
-			for (const item of (items ?? []) as ApiResource[]) {
-				await client.remove({ id: item.id, type: "appScreenshots" });
-				deleted++;
-			}
+		} else {
+			await storeCall(async () => {
+				const { data: items } = await client.readAll(
+					`appScreenshotSets/${screenshotSetId}/appScreenshots`,
+				);
+				for (const item of items ?? []) {
+					try {
+						await client.remove({ id: item.id, type: "appScreenshots" });
+					} catch (err) {
+						// Somebody else was faster.
+						if (!isAscNotFound(err)) throw err;
+					}
+					deleted++;
+				}
+			});
 		}
 
 		log.info(
@@ -3785,8 +4109,8 @@ export class PublishingService {
 				);
 
 			for (const version of editableVersions) {
-				// Languages this version is about to push, so each can be reported.
-				const dirtyLocLangs = (
+				// What this version is about to push, so each can be reported.
+				const dirtyRefs = (
 					await db
 						.select({ language: versionLocalizations.language })
 						.from(versionLocalizations)
@@ -3798,6 +4122,8 @@ export class PublishingService {
 							),
 						)
 				).map((row) => row.language);
+				if (version.copyrightDirty && version.copyright)
+					dirtyRefs.push(COPYRIGHT_REF);
 
 				try {
 					const result = await PublishingService.publishVersionLocalizations(
@@ -3821,17 +4147,17 @@ export class PublishingService {
 						const [lang] = e.split(":");
 						if (lang) errorByLang.set(lang.trim(), e);
 					}
-					for (const language of dirtyLocLangs) {
-						const failure = errorByLang.get(language);
+					for (const ref of dirtyRefs) {
+						const failure = errorByLang.get(ref);
 						report.push(
 							failure
 								? {
 										error: failure,
 										kind: "localization",
-										ref: language,
+										ref,
 										status: "failed",
 									}
-								: { kind: "localization", ref: language, status: "published" },
+								: { kind: "localization", ref, status: "published" },
 						);
 					}
 				} catch (err) {
@@ -3840,11 +4166,11 @@ export class PublishingService {
 						{ appId, err: detail },
 						"Failed to publish version localizations",
 					);
-					for (const language of dirtyLocLangs) {
+					for (const ref of dirtyRefs) {
 						report.push({
 							error: detail,
 							kind: "localization",
-							ref: language,
+							ref,
 							status: "failed",
 						});
 					}
@@ -3856,12 +4182,20 @@ export class PublishingService {
 
 		// Submit for review if requested (App Store only). Not with a refused
 		// change: Apple would review a version the user did not approve.
-		const submittedForReview =
+		let submittedForReview = false;
+		let submitError: string | undefined;
+		if (
 			options?.submitForReview === true &&
 			app.store.type === "app_store" &&
-			failed === 0;
-		if (submittedForReview) {
-			await PublishingService.submitForReview(appId);
+			failed === 0
+		) {
+			try {
+				await PublishingService.submitForReview(appId);
+				submittedForReview = true;
+			} catch (err) {
+				submitError = errorMessage(err);
+				log.error({ appId, err: submitError }, "Failed to submit for review");
+			}
 		}
 
 		log.info(
@@ -3880,6 +4214,7 @@ export class PublishingService {
 			listings: listingResult,
 			report,
 			submittedForReview,
+			...(submitError ? { submitError } : {}),
 			versionLocalizations: versionLocResult,
 		};
 	}
@@ -4046,6 +4381,19 @@ export class PublishingService {
 			});
 		}
 
+		try {
+			return await PublishingService.submitVersionForReview(app);
+		} catch (err) {
+			// Pass on what Apple misses (age rating, build, screenshots...); our own
+			// typed errors already say it.
+			if (!(err instanceof Error)) throw err;
+			buildError("storeApiError", { info: extractAscError(err) });
+		}
+	}
+
+	private static async submitVersionForReview(
+		app: Awaited<ReturnType<typeof PublishingService.getAppWithStore>>,
+	) {
 		const credentials = decryptCredentials(
 			app.store.credentials!,
 			app.store.workspaceId,
@@ -4114,12 +4462,12 @@ export class PublishingService {
 		);
 
 		log.info(
-			{ appId, submissionId: submission.id, versionId: version.id },
+			{ appId: app.id, submissionId: submission.id, versionId: version.id },
 			"Submitted app for review",
 		);
 
 		await AppEventsService.record(
-			appId,
+			app.id,
 			"version_submitted",
 			"Submitted for review",
 		);

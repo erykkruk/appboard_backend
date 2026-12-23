@@ -1,6 +1,7 @@
 import Elysia from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
+import { keepConnection } from "@/utils/long-request";
 import {
 	assetIdParams,
 	assetParams,
@@ -86,9 +87,11 @@ export const assetsController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/assets/sync",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return AssetsService.syncFromStore(params.appId);
+			return keepConnection({ request, server }, () =>
+				AssetsService.syncFromStore(params.appId),
+			);
 		},
 		{
 			detail: {

@@ -16,6 +16,13 @@ export const ASC_URL_BASE = "https://api.appstoreconnect.apple.com";
 const MAX_ATTEMPTS = 6;
 
 /**
+ * How long one attempt may stay unanswered. Bun's own limit is minutes, which
+ * with the retries would hold a publish for half an hour. Only for reads and
+ * deletes: a write that was cut off here may still have been applied.
+ */
+const ATTEMPT_TIMEOUT_MS = 60_000;
+
+/**
  * Verbs that are safe to repeat. A POST is not: Apple may have created the
  * resource and still answered 503, so replaying it would duplicate a screenshot
  * reservation or a review submission. Google's client draws the same line.
@@ -31,9 +38,37 @@ function shouldRetry(status: number, isReplayable: boolean): boolean {
 	return isReplayable && isRetryableStatus(status);
 }
 
+/**
+ * The library keeps the status of an error only when the body is Apple's JSON.
+ * A gateway in front of the API answers with a page or a bare text instead, so
+ * bring that into the same shape: the status decides what happens next.
+ */
+async function asAscError(response: Response): Promise<Response> {
+	const { headers, status, statusText } = response;
+	const body = await response.text();
+	try {
+		if (Array.isArray(JSON.parse(body)?.errors))
+			return new Response(body, { headers, status, statusText });
+	} catch {
+		// Not JSON: described by its status below.
+	}
+	const title = `App Store Connect answered ${status} ${statusText}`.trim();
+	// The library compares the content type literally.
+	return new Response(
+		JSON.stringify({ errors: [{ status: String(status), title }] }),
+		{ headers: { "content-type": "application/json" }, status, statusText },
+	);
+}
+
+/** The client library hands the options of a request through to `ascFetch`. */
+export interface AscRequestOptions extends RequestInit {
+	/** Fewer attempts, for a read that the caller can do without. */
+	maxAttempts?: number;
+}
+
 export type AscFetch = (
 	url: string,
-	options?: RequestInit,
+	options?: AscRequestOptions,
 ) => Promise<Response>;
 
 /**
@@ -57,7 +92,9 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 		const isAscRequest = url.startsWith(ASC_URL_BASE);
 		const method = (options?.method ?? "GET").toUpperCase();
 		const isReplayable = REPLAYABLE_METHODS.has(method);
+		const maxAttempts = options?.maxAttempts ?? MAX_ATTEMPTS;
 		let refreshedToken = false;
+		let mayBeApplied = false;
 
 		for (let attempt = 1; ; attempt++) {
 			const requestOptions: RequestInit = { ...options };
@@ -69,6 +106,8 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 					`Bearer ${await getAscToken(credentials)}`,
 				);
 				requestOptions.headers = headers;
+				if (isReplayable)
+					requestOptions.signal = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
 			}
 
 			let response: Response;
@@ -77,7 +116,8 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 			} catch (err) {
 				// A POST that never got a response may still have been applied by
 				// Apple, so only replay it when the verb is safe to repeat.
-				if (!isReplayable || attempt >= MAX_ATTEMPTS) throw err;
+				if (!isReplayable || attempt >= maxAttempts) throw err;
+				mayBeApplied = true;
 				const delay = computeBackoffMs(attempt);
 				log.warn({ attempt, delay, err, url }, "Network error, retrying");
 				await sleep(delay);
@@ -95,10 +135,14 @@ export function createAscFetch(credentials: AppStoreApiCredentials): AscFetch {
 
 			if (
 				!shouldRetry(response.status, isReplayable) ||
-				attempt >= MAX_ATTEMPTS
+				attempt >= maxAttempts
 			) {
-				return response;
+				// The attempt that was not answered had removed it already.
+				if (method === "DELETE" && response.status === 404 && mayBeApplied)
+					return new Response(null, { status: 204 });
+				return isAscRequest && !response.ok ? asAscError(response) : response;
 			}
+			mayBeApplied ||= response.status >= 500;
 
 			const delay = nextDelayMs(attempt, response.headers.get("retry-after"));
 			log.warn(

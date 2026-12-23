@@ -1,6 +1,7 @@
 import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
+import { keepConnection } from "@/utils/long-request";
 import {
 	exportQuery,
 	listingLanguageParams,
@@ -146,9 +147,11 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/listings/publish",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return ListingsService.publish(params.appId);
+			return keepConnection({ request, server }, () =>
+				ListingsService.publish(params.appId),
+			);
 		},
 		{
 			detail: {

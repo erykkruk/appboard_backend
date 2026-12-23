@@ -89,11 +89,11 @@ export class AmazonAppstoreProvider extends AlternativeStoreProvider {
 		const listings = await this.getListings(appId);
 		return listings.map((listing) => ({
 			fullDesc: listing.fullDescription ?? "",
-			keywords: listing.keywords?.join(", "),
+			keywords: listing.keywords?.join(", ") ?? "",
 			language: listing.language,
 			shortDesc: listing.shortDescription ?? "",
 			title: listing.title ?? "",
-			whatsNew: listing.recentChanges,
+			whatsNew: listing.recentChanges ?? "",
 		}));
 	}
 

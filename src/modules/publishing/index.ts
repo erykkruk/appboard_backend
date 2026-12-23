@@ -2,6 +2,14 @@ import Elysia, { t } from "elysia";
 import { authGuard } from "@/modules/auth";
 import { verifyAppOwnership } from "@/modules/auth/verify-ownership";
 import { SettingsService } from "@/modules/settings/settings.service";
+import {
+	ASC_NOT_ANSWERING,
+	extractAscError,
+	isAscOutage,
+	MAX_ASC_OUTAGES,
+} from "@/providers/app-store/asc-errors";
+import { buildError, errorData } from "@/utils/errors";
+import { keepConnection } from "@/utils/long-request";
 import { PublishingService } from "./publishing.service";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
@@ -40,10 +48,25 @@ async function withScreenshotCopy<T extends Record<string, unknown>>(
 			copyFrom,
 			targetLocale,
 		);
-		return { ...result, screenshotsCopied: copyResult.copied };
+		return {
+			...result,
+			screenshotsCopied: copyResult.copied,
+			...(copyResult.error ? { screenshotsCopyError: true } : {}),
+		};
 	} catch {
 		return { ...result, screenshotsCopied: 0, screenshotsCopyError: true };
 	}
+}
+
+/**
+ * A 200 means that every change is in the store. The accepted languages are
+ * already recorded, so a second try sends only what was refused.
+ */
+function refusalsAsError<T extends { errors?: string[] }>(result: T): T {
+	if (result.errors?.length) {
+		buildError("storeApiError", { info: result.errors.join("; ") });
+	}
+	return result;
 }
 
 export const publishingController = new Elysia({ prefix: "/apps" })
@@ -152,11 +175,13 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/publish",
-		async ({ body, params, workspaceId }) => {
+		async ({ body, params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishAll(params.appId, {
-				submitForReview: body?.submitForReview,
-			});
+			return keepConnection({ request, server }, () =>
+				PublishingService.publishAll(params.appId, {
+					submitForReview: body?.submitForReview,
+				}),
+			);
 		},
 		{
 			body: t.Optional(
@@ -173,9 +198,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.get(
 		"/:appId/publishing/versions",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.listVersions(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.listVersions(params.appId),
+			);
 		},
 		{
 			detail: {
@@ -334,11 +361,10 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.get(
 		"/:appId/publishing/versions/:versionId/screenshots",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.getVersionScreenshots(
-				params.appId,
-				params.versionId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.getVersionScreenshots(params.appId, params.versionId),
 			);
 		},
 		{
@@ -552,8 +578,18 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 				error?: string;
 				targetLanguage: string;
 			}[] = [];
+			let firstError: unknown;
+			let outages = 0;
 			for (const target of targets) {
 				if (!target || target === body.sourceLanguage) continue;
+				if (outages >= MAX_ASC_OUTAGES) {
+					results.push({
+						copied: 0,
+						error: ASC_NOT_ANSWERING,
+						targetLanguage: target,
+					});
+					continue;
+				}
 				try {
 					const result = await PublishingService.copyScreenshots(
 						params.appId,
@@ -563,14 +599,35 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 						body.displayType,
 						body.copyLocalizations,
 					);
-					results.push({ copied: result.copied, targetLanguage: target });
+					results.push({ ...result, targetLanguage: target });
+					outages = 0;
 				} catch (err) {
+					firstError ??= err;
+					outages =
+						isAscOutage(err) || errorData(err).unavailable ? outages + 1 : 0;
 					results.push({
 						copied: 0,
-						error: err instanceof Error ? err.message : String(err),
+						error: extractAscError(err),
 						targetLanguage: target,
 					});
 				}
+			}
+
+			// Nothing worked for any language: that is an error, not "copied 0".
+			// With the text option the drafts have the text already, whatever
+			// happened to the screenshots, so then the reasons stay in `results`.
+			if (
+				!body.copyLocalizations &&
+				results.length > 0 &&
+				results.every((r) => r.error && !r.copied)
+			) {
+				const sameReason = new Set(results.map((r) => r.error)).size === 1;
+				if (sameReason && !(firstError instanceof Error)) throw firstError;
+				buildError("storeApiError", {
+					info: results
+						.map((r) => `${r.targetLanguage}: ${r.error}`)
+						.join("; "),
+				});
 			}
 
 			const copied = results.reduce((sum, r) => sum + r.copied, 0);
@@ -603,11 +660,10 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.delete(
 		"/:appId/publishing/screenshots/:screenshotId",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.deleteScreenshot(
-				params.appId,
-				params.screenshotId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.deleteScreenshot(params.appId, params.screenshotId),
 			);
 		},
 		{
@@ -645,11 +701,13 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.delete(
 		"/:appId/publishing/screenshot-sets/:screenshotSetId",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.deleteAllScreenshots(
-				params.appId,
-				params.screenshotSetId,
+			return keepConnection({ request, server }, () =>
+				PublishingService.deleteAllScreenshots(
+					params.appId,
+					params.screenshotSetId,
+				),
 			);
 		},
 		{
@@ -781,9 +839,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/sync-versions",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.syncVersions(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.syncVersions(params.appId),
+			);
 		},
 		{
 			detail: {
@@ -795,17 +855,21 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/versions/:versionId/publish-localizations",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishVersionLocalizations(
-				params.appId,
-				params.versionId,
+			return refusalsAsError(
+				await keepConnection({ request, server }, () =>
+					PublishingService.publishVersionLocalizations(
+						params.appId,
+						params.versionId,
+					),
+				),
 			);
 		},
 		{
 			detail: {
 				description:
-					"Push dirty version localization drafts to App Store Connect",
+					"Push dirty version localization drafts to App Store Connect; answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: t.Object({
@@ -816,14 +880,18 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/publish-localizations",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.publishAllDirtyLocalizations(params.appId);
+			return refusalsAsError(
+				await keepConnection({ request, server }, () =>
+					PublishingService.publishAllDirtyLocalizations(params.appId),
+				),
+			);
 		},
 		{
 			detail: {
 				description:
-					"Push ALL dirty version localizations (every version) to App Store Connect",
+					"Push ALL pending texts (listing drafts and every editable version) to App Store Connect; answers 502 with the reasons when any language was refused",
 				tags: ["Publishing"],
 			},
 			params: appIdParams,
@@ -867,9 +935,11 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 	)
 	.post(
 		"/:appId/publishing/submit-review",
-		async ({ params, workspaceId }) => {
+		async ({ params, request, server, workspaceId }) => {
 			await verifyAppOwnership(params.appId, workspaceId!);
-			return PublishingService.submitForReview(params.appId);
+			return keepConnection({ request, server }, () =>
+				PublishingService.submitForReview(params.appId),
+			);
 		},
 		{
 			detail: {

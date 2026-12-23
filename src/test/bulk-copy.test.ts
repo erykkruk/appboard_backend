@@ -157,6 +157,7 @@ describe("bulk copy", () => {
 				isDirty: true,
 				keywords: SOURCE_KEYWORDS_FIELD,
 				language: "en-US",
+				promoText: "",
 				source: "draft",
 				title: SOURCE_TITLE,
 			},
@@ -171,6 +172,7 @@ describe("bulk copy", () => {
 				appId: targetAppId,
 				fullDesc: "Remote description",
 				language: "en-US",
+				promoText: "Target promo",
 				source: "remote",
 				title: "Old target title",
 			},
@@ -341,6 +343,8 @@ describe("bulk copy", () => {
 		expect(enDraft?.keywords).toBe(SOURCE_KEYWORDS_FIELD);
 		// Untouched remote fields survive the draft creation.
 		expect(enDraft?.fullDesc).toBe("Remote description");
+		// The source has none, which is nothing to copy.
+		expect(enDraft?.promoText).toBe("Target promo");
 		const deDraft = drafts.find((d) => d.language === "de-DE");
 		expect(deDraft?.title).toBe("Pomo: Fokus Timer");
 

@@ -9,7 +9,14 @@ import {
 	nextDelayMs,
 	sleep,
 } from "@/utils/backoff";
+import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
+import {
+	extractAscError,
+	isAscNotFound,
+	isAscOutage,
+	MAX_ASC_OUTAGES,
+} from "./asc-errors";
 
 const log = createLogger("app-store-upload");
 
@@ -81,12 +88,12 @@ export async function uploadAndCommitAsset(
 		await client.update(reservation, {
 			attributes: { sourceFileChecksum, uploaded: true },
 		});
+
+		await waitForDelivery(client, reservation, label, pollOptions);
 	} catch (err) {
 		await discardReservation(client, reservation, label);
 		throw err;
 	}
-
-	await waitForDelivery(client, reservation, label, pollOptions);
 
 	return { sourceFileChecksum };
 }
@@ -135,15 +142,15 @@ function readAssetDelivery(
 /**
  * Waits for Apple to finish processing the delivered bytes.
  *
- * Only `FAILED` means the asset is garbage and must be removed. A slow queue or
- * a hiccup on the read-back does NOT — deleting there would destroy a
- * successfully uploaded screenshot, which is strictly worse than leaving one
- * that is still processing. So a timeout is a warning, not an error: the bytes
- * are committed and Apple will finish on its own.
+ * Only `FAILED` means the asset is garbage and must be removed, which the caller
+ * does when this throws. A slow queue or a hiccup on the read-back does NOT:
+ * deleting there would destroy a successfully uploaded screenshot, which is
+ * strictly worse than leaving one that is still processing. So a timeout is a
+ * warning, not an error: the bytes are committed and Apple will finish on its own.
  */
 export async function waitForDelivery(
 	client: ApiClient,
-	reservation: ApiResourceWithLinks,
+	reservation: { id: string; links?: Record<string, string>; type: string },
 	label: string,
 	{
 		intervalMs = DELIVERY_POLL_INTERVAL_MS,
@@ -166,7 +173,6 @@ export async function waitForDelivery(
 			if (outcome.state === "complete") return;
 
 			if (outcome.state === "rejected") {
-				await discardReservation(client, reservation, label);
 				throw new Error(
 					`${label} was rejected by Apple: ${JSON.stringify(outcome.errors ?? [])}`,
 				);
@@ -244,21 +250,64 @@ async function uploadPart(
 	}
 }
 
+/** Returns the error when the asset is still in the store, null when it is gone. */
 export async function discardReservation(
 	client: ApiClient,
 	reservation: { id: string; type: string },
 	label: string,
-): Promise<void> {
+): Promise<unknown> {
 	try {
 		await client.remove({ id: reservation.id, type: reservation.type });
 		log.info(
 			{ id: reservation.id, label },
 			"Discarded failed asset reservation",
 		);
+		return null;
 	} catch (err) {
 		log.warn(
 			{ err, id: reservation.id, label },
 			"Failed to discard asset reservation",
 		);
+		return err;
 	}
+}
+
+/**
+ * Takes back what a failed call has created, in the given order, and returns
+ * what is still in the store. It stops once Apple does not answer: every
+ * further delete would only wait through its own retries.
+ */
+export async function discardAll(
+	client: ApiClient,
+	resources: { id: string; type: string }[],
+	label: string,
+): Promise<{ id: string; type: string }[]> {
+	const left: { id: string; type: string }[] = [];
+	let outages = 0;
+	for (const resource of resources) {
+		if (outages >= MAX_ASC_OUTAGES) {
+			left.push(resource);
+			continue;
+		}
+		const error = await discardReservation(client, resource, label);
+		if (!error || isAscNotFound(error)) {
+			outages = 0;
+			continue;
+		}
+		outages = isAscOutage(error) ? outages + 1 : 0;
+		left.push(resource);
+	}
+	return left;
+}
+
+/**
+ * Passes a failure on and says so when the listing could not be put back.
+ * `maybeListed` also counts what Apple may have created without saying so.
+ */
+export function failAfterRollback(err: unknown, maybeListed: number): never {
+	if (maybeListed === 0) throw err;
+	buildError("storeApiError", {
+		info: `${extractAscError(err)} (new screenshots that may still be on the listing: ${maybeListed})`,
+		unavailable: isAscOutage(err),
+	});
 }

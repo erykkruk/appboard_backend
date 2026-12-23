@@ -32,7 +32,7 @@ import type {
 } from "@/providers/store-provider";
 import { buildError } from "@/utils/errors";
 import { createLogger } from "@/utils/logger";
-import { extractAscError } from "./asc-errors";
+import { extractAscError, isAscOutage } from "./asc-errors";
 import { uploadAndCommitAsset } from "./asc-upload";
 import {
 	addDuoScreenshots,
@@ -40,9 +40,11 @@ import {
 	IPHONE_DUO_DISPLAY_TYPE,
 	isDuoScreenshotId,
 	listDuoScreenshots,
+	OPTIONAL_READ,
 	removeDuoScreenshot,
 } from "./asset-library";
 import { createAppStoreClient } from "./client";
+import { readScreenshotSets } from "./screenshot-sets";
 import { type AppStoreCredentials, isMockCredentials } from "./types";
 
 const log = createLogger("app-store");
@@ -445,12 +447,33 @@ export const EDITABLE_VERSION_STATES = [
 	"INVALID_BINARY",
 ];
 
+/** Listing fields that App Store Connect keeps in the app info... */
+const APP_INFO_FIELDS = ["title", "shortDesc", "privacyUrl"] as const;
+/** ...and in the version. The two are saved by separate requests. */
+const VERSION_FIELDS = [
+	"fullDesc",
+	"keywords",
+	"whatsNew",
+	"promoText",
+	"marketingUrl",
+	"supportUrl",
+] as const;
+
+function definedFields(
+	data: ListingUpdateData,
+	fields: readonly (keyof ListingUpdateData)[],
+): (keyof ListingUpdateData)[] {
+	return fields.filter((field) => data[field] !== undefined);
+}
+
 /**
- * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`.
- * Apple still returns both, so prefer the new field and fall back to the old.
+ * `appStoreState` is deprecated (ASC spec 3.3) in favour of `appVersionState`
+ * on a version and `state` on an app info. Apple still returns both, so prefer
+ * the new field and fall back to the old.
  */
 export function versionState(version: ApiResource): string | undefined {
 	return (version.attributes.appVersionState ??
+		version.attributes.state ??
 		version.attributes.appStoreState) as string | undefined;
 }
 
@@ -474,6 +497,8 @@ export function currentAppInfo(appInfos: ApiResource[]): ApiResource {
 
 export class AppStoreProvider implements StoreProvider {
 	private readonly isMock: boolean;
+	/** Set by the first failed Duo read: a sync does not ask again per language. */
+	private duoUnavailable = false;
 
 	constructor(private readonly credentials: AppStoreCredentials) {
 		this.isMock = isMockCredentials(credentials);
@@ -664,20 +689,19 @@ export class AppStoreProvider implements StoreProvider {
 				const locale = attrs.locale as string;
 				const versionLoc = versionLocByLang.get(locale);
 
+				// Empty, not left out: a new version starts without the What's New of
+				// the last one, and our copy has to lose it too.
 				return {
 					fullDesc: (versionLoc?.attributes?.description as string) ?? "",
 					keywords: (versionLoc?.attributes?.keywords as string) ?? "",
 					language: locale,
-					marketingUrl:
-						(versionLoc?.attributes?.marketingUrl as string) ?? undefined,
-					privacyUrl: (attrs.privacyPolicyUrl as string) ?? undefined,
-					promoText:
-						(versionLoc?.attributes?.promotionalText as string) ?? undefined,
+					marketingUrl: (versionLoc?.attributes?.marketingUrl as string) ?? "",
+					privacyUrl: (attrs.privacyPolicyUrl as string) ?? "",
+					promoText: (versionLoc?.attributes?.promotionalText as string) ?? "",
 					shortDesc: (attrs.subtitle as string) ?? "",
-					supportUrl:
-						(versionLoc?.attributes?.supportUrl as string) ?? undefined,
+					supportUrl: (versionLoc?.attributes?.supportUrl as string) ?? "",
 					title: (attrs.name as string) ?? "",
-					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? undefined,
+					whatsNew: (versionLoc?.attributes?.whatsNew as string) ?? "",
 				};
 			});
 
@@ -730,8 +754,11 @@ export class AppStoreProvider implements StoreProvider {
 				);
 			}
 
-			// One refused part does not stop the other, but the caller must know.
+			// One refused part does not stop the other, but the caller must know
+			// both: what was refused and what is in the store already.
 			const refused: string[] = [];
+			const saved: (keyof ListingUpdateData)[] = [];
+			let unavailable = false;
 
 			// Update appInfoLocalization (title, subtitle, privacyUrl)
 			const infoAttributes: Record<string, unknown> = {};
@@ -750,11 +777,13 @@ export class AppStoreProvider implements StoreProvider {
 						},
 						{ attributes: infoAttributes },
 					);
+					saved.push(...definedFields(data, APP_INFO_FIELDS));
 					log.info(
 						{ appId, fields: Object.keys(infoAttributes), language },
 						"Updated appInfoLocalization",
 					);
 				} catch (err) {
+					unavailable = isAscOutage(err, { write: true });
 					const fields = Object.keys(infoAttributes);
 					log.warn(
 						{ appId, err, fields, language },
@@ -781,20 +810,24 @@ export class AppStoreProvider implements StoreProvider {
 
 			if (Object.keys(versionAttributes).length > 0) {
 				const fields = Object.keys(versionAttributes);
+				let writing = false;
 				try {
 					const versionLocId = await this.editableVersionLocalizationId(
 						appId,
 						language,
 					);
+					writing = true;
 					await update(
 						{ id: versionLocId, type: "appStoreVersionLocalizations" },
 						{ attributes: versionAttributes },
 					);
+					saved.push(...definedFields(data, VERSION_FIELDS));
 					log.info(
 						{ appId, fields, language },
 						"Updated appStoreVersionLocalization",
 					);
 				} catch (err) {
+					unavailable ||= isAscOutage(err, { write: writing });
 					log.warn(
 						{ appId, err, fields, language },
 						"App Store Connect refused the appStoreVersionLocalization update",
@@ -803,13 +836,23 @@ export class AppStoreProvider implements StoreProvider {
 				}
 			}
 
-			if (refused.length > 0) throw new Error(refused.join("; "));
+			if (refused.length > 0) {
+				buildError("storeApiError", {
+					info: refused.join("; "),
+					saved,
+					unavailable: unavailable && saved.length === 0,
+				});
+			}
 		} catch (err) {
 			log.error(
 				{ appId, err, language },
 				"Failed to update listing in App Store Connect",
 			);
-			buildError("storeApiError", { info: extractAscError(err) });
+			if (!(err instanceof Error)) throw err;
+			buildError("storeApiError", {
+				info: extractAscError(err),
+				unavailable: isAscOutage(err),
+			});
 		}
 	}
 
@@ -859,23 +902,14 @@ export class AppStoreProvider implements StoreProvider {
 				return [];
 			}
 
-			const { data: screenshotSets } = await readAll(
-				`appStoreVersionLocalizations/${targetLoc.id}/appScreenshotSets`,
-			);
-
 			const assets: AssetData[] = [];
 
-			for (const set of (screenshotSets ?? []) as ApiResource[]) {
-				const displayType =
-					(set.attributes.screenshotDisplayType as string) ?? "unknown";
+			for (const set of await readScreenshotSets(client, targetLoc.id)) {
 				const deviceType =
-					SCREENSHOT_DISPLAY_TYPE_TO_DEVICE[displayType] ?? displayType;
+					SCREENSHOT_DISPLAY_TYPE_TO_DEVICE[set.displayType] ??
+					(set.displayType || "unknown");
 
-				const { data: screenshots } = await readAll(
-					`appScreenshotSets/${set.id}/appScreenshots`,
-				);
-
-				for (const screenshot of (screenshots ?? []) as ApiResource[]) {
+				for (const screenshot of set.screenshots) {
 					const attrs = screenshot.attributes;
 					const imageAsset = attrs.imageAsset as
 						| Record<string, unknown>
@@ -892,13 +926,22 @@ export class AppStoreProvider implements StoreProvider {
 				}
 			}
 
-			try {
-				for (const duo of await listDuoScreenshots(client, targetLoc.id)) {
-					assets.push(toDuoAsset(duo));
+			// Duo comes from another Apple API: the other devices still sync.
+			if (!this.duoUnavailable) {
+				try {
+					const placed = await listDuoScreenshots(
+						client,
+						targetLoc.id,
+						OPTIONAL_READ,
+					);
+					assets.push(...placed.map(toDuoAsset));
+				} catch (err) {
+					this.duoUnavailable = true;
+					log.warn(
+						{ appId, err, language },
+						"Could not read iPhone Duo assets",
+					);
 				}
-			} catch (err) {
-				// Duo comes from another Apple API: the other devices still sync.
-				log.warn({ appId, err, language }, "Could not read iPhone Duo assets");
 			}
 
 			log.info(
@@ -973,18 +1016,25 @@ export class AppStoreProvider implements StoreProvider {
 					files: [{ buffer: file, fileName }],
 					localizationId: targetLoc.id,
 				});
-				const placed = await listDuoScreenshots(client, targetLoc.id);
-				const duo = placed.find((screenshot) => screenshot.id === duoId);
-				if (!duo) {
-					throw new Error(
-						`iPhone Duo screenshot ${duoId} was placed but App Store Connect does not list it`,
-					);
-				}
 				log.info(
 					{ appId, language, screenshotId: duoId },
 					"iPhone Duo screenshot uploaded to App Store Connect",
 				);
-				return toDuoAsset(duo);
+				// The upload is done: a failed look at it must not read as a failed
+				// upload. The next sync fills in what is missing.
+				const placed = await listDuoScreenshots(client, targetLoc.id).catch(
+					() => [],
+				);
+				const duo = placed.find((screenshot) => screenshot.id === duoId);
+				return duo
+					? toDuoAsset(duo)
+					: {
+							assetType: "screenshot",
+							deviceType: metadata.deviceType,
+							externalId: duoId,
+							fileSize: file.length,
+							url: "",
+						};
 			}
 
 			// Find or create the screenshot set for this device type
@@ -1019,9 +1069,12 @@ export class AppStoreProvider implements StoreProvider {
 			const screenshotId = reservation.id;
 
 			// imageAsset only exists once Apple has processed the upload, so it has
-			// to be read back — the reservation response never carries it.
-			const { data: uploaded } = await read(`appScreenshots/${screenshotId}`);
-			const imageAsset = (uploaded as unknown as ApiResource | undefined)
+			// to be read back: the reservation response never carries it. The upload
+			// is done either way, and the next sync fills in what is missing.
+			const uploaded = await read(`appScreenshots/${screenshotId}`).catch(
+				() => undefined,
+			);
+			const imageAsset = (uploaded?.data as unknown as ApiResource | undefined)
 				?.attributes?.imageAsset as Record<string, unknown> | undefined;
 
 			log.info(

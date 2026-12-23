@@ -6,15 +6,20 @@ import { createLogger } from "@/utils/logger";
 const log = createLogger("error-log");
 
 const MESSAGE_MAX = 2000;
+// Text beyond this is dropped before the patterns run: it bounds their work.
+const SCRUB_MAX = 4 * MESSAGE_MAX;
 
 // Patterns whose matches are replaced before anything is written to the DB, so
 // pasted keys / tokens / PEM blobs never land in the error log.
 const SECRET_PATTERNS: RegExp[] = [
-	/-----BEGIN[\s\S]*?END[^-]*-----/g, // PEM private keys
+	/-----BEGIN[\s\S]*?(?:-----END[^-]*-----|$)/g, // PEM private keys, also cut off
 	/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, // bearer tokens
-	/\b(sk|pk|rk)-[A-Za-z0-9-_]{16,}\b/g, // sk-/pk- style API keys
-	/"private_key"\s*:\s*"[^"]*"/g, // service-account JSON private_key
+	/\b(sk|pk|rk)-[A-Za-z0-9-_]{16,}\b/gi, // sk-/pk- style API keys
+	/"private_key"\s*:\s*"[^"]*"?/g, // service-account JSON private_key
 	/\beyJ[A-Za-z0-9._-]{20,}\b/g, // JWTs
+	/(?:\n|\\n)params: [\s\S]*/g, // parameters of a failed database query
+	/\(was [^\n]*/g, // the received value in an ArkType message
+	/Unexpected identifier "[^"\n]*/g, // the first word of text that is not JSON
 ];
 
 /** Replace any secret-looking substrings with a placeholder. */
@@ -58,7 +63,7 @@ export const ErrorLogService = {
 	 */
 	record(input: ErrorLogInput): void {
 		const message = input.message
-			? scrubSecrets(input.message).slice(0, MESSAGE_MAX)
+			? scrubSecrets(input.message.slice(0, SCRUB_MAX)).slice(0, MESSAGE_MAX)
 			: null;
 		const context = input.context
 			? (JSON.parse(scrubSecrets(JSON.stringify(input.context))) as Record<
@@ -75,7 +80,7 @@ export const ErrorLogService = {
 				level: input.level ?? "error",
 				message,
 				method: input.method ?? null,
-				path: input.path?.slice(0, 512) ?? null,
+				path: input.path ? scrubSecrets(input.path).slice(0, 512) : null,
 				statusCode: input.statusCode ?? null,
 				userId: input.userId ?? null,
 				workspaceId: input.workspaceId ?? null,
