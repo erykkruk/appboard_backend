@@ -1111,7 +1111,8 @@ export const tools: RegisteredTool[] = [
 			"languages of the app and saves drafts. Read changes_get first: " +
 			"unpublished drafts in those languages are replaced. The answer gives " +
 			"them back only when every language worked, and long ones only for a " +
-			"few languages, so read what must be kept with listings_list first. " +
+			"few languages, so read what must be kept first, with changes_get and a " +
+			"language. " +
 			"Fields marked as do-not-translate are copied. Needs an OpenRouter " +
 			"key and takes some seconds per language.",
 		effect: "rewrite",
@@ -1818,8 +1819,8 @@ export const tools: RegisteredTool[] = [
 			const status =
 				failed.length > 0
 					? published.length > 0
-						? "The store refused a part of the changes. Those are still pending."
-						: "The store refused the changes. They are still pending."
+						? "The store took only a part of the changes. `failed` has the reasons, changes_get shows what is still pending."
+						: "The store refused changes. `failed` has the reasons, changes_get shows what is still pending."
 					: published.length === 0
 						? submittedForReview
 							? "No text was waiting. The version was submitted for review. Not live before Apple approves it."

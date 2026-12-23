@@ -15,6 +15,7 @@ import {
 } from "@/modules/listings/listings.service";
 import {
 	changeTexts,
+	OTHERS_SAVED,
 	PUBLISH_RUNNING,
 	watchPublishes,
 	whilePublishing,
@@ -1801,7 +1802,7 @@ export class PublishingService {
 		if (!dbVersion)
 			buildError("notFound", { info: "Version not found in local cache" });
 
-		await changeTexts(appId, async (tx) => {
+		const replacedListingDraft = await changeTexts(appId, async (tx) => {
 			// Find the remote localization to get language
 			const [remoteLoc] = await tx
 				.select()
@@ -1875,18 +1876,17 @@ export class PublishingService {
 					],
 				});
 
-			if (dbVersion.isEditable) {
-				const edited: VersionText = {};
-				for (const field of VERSION_LOC_FIELDS) {
-					const value = data[field];
-					if (value !== undefined && !sameText(value, base[field]))
-						edited[field] = value;
-				}
-				await overrideListingDraft(tx, appId, remoteLoc.language, edited, {
-					before: base,
-					store: remoteLoc,
-				});
+			if (!dbVersion.isEditable) return {};
+			const edited: VersionText = {};
+			for (const field of VERSION_LOC_FIELDS) {
+				const value = data[field];
+				if (value !== undefined && !sameText(value, base[field]))
+					edited[field] = value;
 			}
+			return overrideListingDraft(tx, appId, remoteLoc.language, edited, {
+				before: base,
+				store: remoteLoc,
+			});
 		});
 
 		log.info(
@@ -1894,7 +1894,13 @@ export class PublishingService {
 			"Saved version localization draft locally",
 		);
 
-		return { savedLocally: true, updated: true };
+		return {
+			...(Object.keys(replacedListingDraft).length > 0
+				? { replacedListingDraft }
+				: {}),
+			savedLocally: true,
+			updated: true,
+		};
 	}
 
 	/** Every version that can still be edited, with what waits in it now. */
@@ -2183,7 +2189,10 @@ export class PublishingService {
 				});
 
 				if (titleRefusal !== null) {
-					errors.push(`${draft.language}: title/subtitle: ${titleRefusal}`);
+					const rest = Object.keys(versionLocAttrs).length > 0;
+					errors.push(
+						`${draft.language}: title/subtitle: ${titleRefusal}${rest ? ` ${OTHERS_SAVED}` : ""}`,
+					);
 					continue;
 				}
 

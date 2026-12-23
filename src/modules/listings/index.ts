@@ -145,7 +145,7 @@ export const listingsController = new Elysia({ prefix: "/apps" })
 			body: updateListingBody,
 			detail: {
 				description:
-					"Auto-save listing draft to local DB. `replacedVersionDraft` holds unsent texts of the version editor that the edit replaced",
+					"Auto-save listing draft to local DB. `replacedVersionDraft` holds unsent texts of the version editor that the edit replaced, `changedSince` the fields an undo left alone because somebody has saved another text since",
 				tags: ["Listings"],
 			},
 			params: listingLanguageParams,
