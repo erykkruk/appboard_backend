@@ -12,7 +12,7 @@ import {
 	uuid,
 	varchar,
 } from "drizzle-orm/pg-core";
-import type { AppDevice } from "@/config/const";
+import type { ApiKeyAccess, AppDevice } from "@/config/const";
 import type { AppAuditReport } from "@/modules/audit/audit.types";
 import type {
 	KeywordCompetitor,
@@ -119,6 +119,10 @@ export const apiKeys = pgTable(
 	{
 		id: uuid().defaultRandom().primaryKey(),
 		...timeColumns,
+		access: varchar({ length: 20 })
+			.$type<ApiKeyAccess>()
+			.notNull()
+			.default("full"),
 		keyHash: varchar({ length: 255 }).notNull().unique(),
 		lastUsedAt: timestamp(),
 		name: varchar({ length: 255 }).notNull(),

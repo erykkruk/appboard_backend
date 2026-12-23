@@ -142,6 +142,20 @@ describe("API key isolation + management restrictions", () => {
 		expect(appIds.length).toBeGreaterThan(0);
 	});
 
+	it("tells a key what it may do, and nothing about other keys", async () => {
+		const { data: created } = await createKey(authRequest, "Who am I");
+		const res = await app.handle(
+			bearerRequest("/api/auth/api-keys/current", created.token),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ access: "full" });
+
+		const person = await app.handle(
+			authRequest("http://localhost/api/auth/api-keys/current"),
+		);
+		expect(await person.json()).toEqual({ access: null });
+	});
+
 	it("key management rejects bearer auth (requires a session)", async () => {
 		const { data: created } = await createKey(authRequest, "No self-mint");
 

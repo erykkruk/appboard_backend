@@ -85,6 +85,8 @@ type MovedTexts = UndoData & {
 type SavedDraft = {
 	/** Texts an undo left alone: somebody has saved another one since. */
 	changedSince?: ListingField[];
+	/** The language is gone: its last text was cleared and the store has none. */
+	isRemoved?: true;
 	listing: ListingRow;
 	/** Unsent texts of the version editor that are gone now. */
 	replacedVersionDraft?: ListingText;
@@ -591,14 +593,34 @@ export class ListingsService {
 						source: "draft",
 					})
 					.returning();
+		const isRemoved =
+			!remote && (await ListingsService.dropClearedLanguage(tx, listing, data));
 
 		return {
 			listing,
 			...(changedSince.length > 0 ? { changedSince } : {}),
+			...(isRemoved ? { isRemoved } : {}),
 			...(Object.keys(replacedVersionDraft).length > 0
 				? { replacedVersionDraft }
 				: {}),
 		};
+	}
+
+	/**
+	 * A language without a store text goes away when its last text is cleared.
+	 * As an empty draft it would be sent with every publish, and a store refuses
+	 * a language code it does not know. One the store has comes back by a sync.
+	 */
+	private static async dropClearedLanguage(
+		tx: Transaction,
+		draft: ListingRow,
+		data: UpdateDraftData,
+	): Promise<boolean> {
+		const isCleared =
+			LISTING_FIELDS.some((field) => data[field] === "") &&
+			LISTING_FIELDS.every((field) => !draft[field]);
+		if (isCleared) await tx.delete(listings).where(eq(listings.id, draft.id));
+		return isCleared;
 	}
 
 	static async getDraftDiffs(appId: string) {
@@ -620,6 +642,8 @@ export class ListingsService {
 		}
 
 		const diffs: Array<{
+			/** The store has no texts in this language. */
+			isNewLanguage?: true;
 			language: string;
 			fields: Array<{
 				field: string;
@@ -649,7 +673,11 @@ export class ListingsService {
 			}
 
 			if (fields.length > 0) {
-				diffs.push({ fields, language });
+				diffs.push({
+					fields,
+					...(remote ? {} : { isNewLanguage: true }),
+					language,
+				});
 			}
 		}
 
@@ -1370,16 +1398,21 @@ export class ListingsService {
 
 		const draft = result.find((l) => l.source === "draft");
 		const remote = result.find((l) => l.source === "remote");
-		// A push holds the older texts back, so the store keeps its own.
-		const sourceListing =
-			draft && remote
-				? {
-						...draft,
-						...Object.fromEntries(
-							draft.leftoverFields.map((f) => [f, remote[f as ListingField]]),
-						),
-					}
-				: (draft ?? remote);
+		const { store } = await ListingsService.getAppWithStore(appId);
+		let sourceListing = draft ?? remote;
+		if (draft && remote) {
+			// A sent draft of a connected store may be older than the store text, and
+			// a push holds the older texts back: there the text of the store counts.
+			sourceListing =
+				draft.isDirty || store.connectionMode !== "api"
+					? {
+							...draft,
+							...Object.fromEntries(
+								draft.leftoverFields.map((f) => [f, remote[f as ListingField]]),
+							),
+						}
+					: remote;
+		}
 
 		if (!sourceListing) {
 			buildError("notFound", {

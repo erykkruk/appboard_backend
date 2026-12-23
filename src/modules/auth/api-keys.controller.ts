@@ -7,7 +7,7 @@ import { authGuard } from "./index";
 /**
  * Key management requires a real user session. An API key must never be able to
  * mint or revoke other keys, so requests authenticated via the bearer token
- * (userId === null) are rejected here.
+ * (userId === null) are rejected here. `/current` only tells a key about itself.
  */
 function requireSession(userId: string | null): string {
 	if (!userId) {
@@ -24,7 +24,7 @@ export const apiKeysController = new Elysia({ prefix: "/auth/api-keys" })
 		"/",
 		({ body, userId, workspaceId }) => {
 			requireSession(userId);
-			return ApiKeysService.create(workspaceId!, body.name);
+			return ApiKeysService.create(workspaceId!, body.name, body.access);
 		},
 		{
 			body: createApiKeyBody,
@@ -44,6 +44,12 @@ export const apiKeysController = new Elysia({ prefix: "/auth/api-keys" })
 			detail: { description: "List API keys", tags: ["Auth"] },
 		},
 	)
+	.get("/current", ({ apiKeyAccess }) => ({ access: apiKeyAccess }), {
+		detail: {
+			description: "What the API key of this request may do (null = a person)",
+			tags: ["Auth"],
+		},
+	})
 	.delete(
 		"/:id",
 		({ params, userId, workspaceId }) => {

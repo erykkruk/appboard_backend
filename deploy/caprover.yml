@@ -21,6 +21,7 @@ services:
             BETTER_AUTH_SECRET: $$cap_auth_secret
             BETTER_AUTH_URL: https://$$cap_appname.$$cap_root_domain
             ALLOWED_ORIGINS: https://$$cap_appname.$$cap_root_domain
+            PANEL_URL: https://$$cap_appname.$$cap_root_domain
             ENCRYPTION_KEY: ''
             ADMIN_EMAIL: $$cap_admin_email
             ADMIN_PASSWORD: $$cap_admin_password

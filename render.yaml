@@ -1,8 +1,8 @@
 # AppBoard — Render Blueprint (https://render.com/docs/blueprint-spec)
 # One-click: https://render.com/deploy?repo=https://github.com/erykkruk/appboard_backend
 #
-# After the first deploy, set BETTER_AUTH_URL and ALLOWED_ORIGINS on the
-# "appboard-backend" service to the public URL Render assigned to
+# After the first deploy, set BETTER_AUTH_URL, ALLOWED_ORIGINS and PANEL_URL on
+# the "appboard-backend" service to the public URL Render assigned to
 # "appboard-web" (e.g. https://appboard-web.onrender.com), then redeploy.
 # Sign in with ADMIN_EMAIL + the generated ADMIN_PASSWORD via "Sign in with a password".
 databases:
@@ -32,6 +32,8 @@ services:
       - key: BETTER_AUTH_URL
         sync: false
       - key: ALLOWED_ORIGINS
+        sync: false
+      - key: PANEL_URL
         sync: false
       # Blank on purpose: a 64-hex key is generated and persisted on first boot.
       - key: ENCRYPTION_KEY

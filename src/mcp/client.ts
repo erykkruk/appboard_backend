@@ -7,6 +7,7 @@ import type { App } from "@/index";
 const DEFAULT_API_URL = "http://localhost:6680";
 
 export type AppBoardClient = ReturnType<typeof treaty<App>>;
+type ClientOptions = NonNullable<Parameters<typeof treaty<App>>[1]>;
 
 export type McpClientConfig = {
 	apiKey: string;
@@ -24,9 +25,9 @@ export function loadClientConfig(
 	const apiKey = env.APPBOARD_API_KEY?.trim();
 	if (!apiKey) {
 		throw new Error(
-			"APPBOARD_API_KEY is required. Create one via POST /api/auth/api-keys " +
-				"(see src/mcp/README.md) and export it as APPBOARD_API_KEY before " +
-				"starting the MCP server.",
+			"APPBOARD_API_KEY is required. Create a key in the panel under " +
+				"Settings, AI agents (see src/mcp/README.md) and export it as " +
+				"APPBOARD_API_KEY before starting the MCP server.",
 		);
 	}
 
@@ -39,8 +40,12 @@ export function loadClientConfig(
  * Build the typed Eden treaty client. Every request carries the API key as a
  * bearer token, which the backend's auth guard resolves to a workspace.
  */
-export function createClient(config: McpClientConfig): AppBoardClient {
+export function createClient(
+	config: McpClientConfig,
+	options: Pick<ClientOptions, "fetcher" | "parseDate"> = {},
+): AppBoardClient {
 	return treaty<App>(config.apiUrl, {
+		...options,
 		headers: {
 			authorization: `Bearer ${config.apiKey}`,
 		},

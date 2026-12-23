@@ -18,6 +18,7 @@ import { asoProfileController } from "@/modules/aso-profile";
 import { assetsController } from "@/modules/assets";
 import { auditController } from "@/modules/audit";
 import { authGuard } from "@/modules/auth";
+import { apiKeyAccessGuard } from "@/modules/auth/api-key-access.guard";
 import { apiKeysController } from "@/modules/auth/api-keys.controller";
 import { bulkController } from "@/modules/bulk";
 import { dailySummaryController } from "@/modules/daily-summary";
@@ -29,6 +30,7 @@ import { feedbackController } from "@/modules/feedback";
 import { groupAsoProfileController } from "@/modules/group-aso-profile";
 import { historyController } from "@/modules/history";
 import { listingsController } from "@/modules/listings";
+import { mcpController } from "@/modules/mcp";
 import { overviewController } from "@/modules/overview";
 import {
 	privacyDeclarationController,
@@ -64,7 +66,7 @@ const port = Number(config.PORT) || 6680;
 /** Before 1.4 many database queries at once can stop the whole server. */
 const SAFE_BUN_VERSION = ">=1.4.0";
 
-const app = new Elysia()
+export const app = new Elysia()
 	.use(
 		cors({
 			origin: config.ALLOWED_ORIGINS?.split(",") ?? [],
@@ -87,9 +89,14 @@ const app = new Elysia()
 	.use(feedbackController)
 	// Public ASO check-up ingest (free tool) — also pre-auth-guard.
 	.use(publicReportsController)
+	// Hosted MCP server for AI agents: checks the API key itself and answers in
+	// its own format. The return type is spelled out because `app` includes this.
+	.use(mcpController((request): Promise<Response> => app.handle(request)))
 	.use(authGuard)
 	.group("/api", (app) =>
 		app
+			// First: a guard covers only the routes registered after it.
+			.use(apiKeyAccessGuard)
 			.use(featuresController)
 			.use(featureGuard)
 			.use(vaultActionGuard)

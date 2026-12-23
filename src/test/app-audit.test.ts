@@ -5,7 +5,7 @@ import { auditController } from "@/modules/audit";
 import { AuditService } from "@/modules/audit/audit.service";
 import type { AppAuditReport } from "@/modules/audit/audit.types";
 import { db } from "@/utils/db";
-import { appAudits, apps, stores } from "@/utils/db/schema";
+import { appAudits, apps, listings, stores } from "@/utils/db/schema";
 import { errorHandler } from "@/utils/errors/errorHandler";
 import {
 	authGuard,
@@ -172,6 +172,15 @@ describe("app audit", () => {
 		stubItunes();
 		const seeded = await seedApp(getTestWorkspaceId());
 		storeIds.push(seeded.storeId);
+		await db.insert(listings).values(
+			["de-DE", "en-US"].map((language) => ({
+				appId: seeded.appId,
+				isDirty: true,
+				language,
+				source: "draft",
+				title: `Pomo ${language}`,
+			})),
+		);
 
 		const first = await app.handle(
 			authRequest(`http://localhost/api/apps/${seeded.appId}/audit`),
@@ -195,11 +204,14 @@ describe("app audit", () => {
 			report: {
 				country: string;
 				keywords: unknown[];
+				language: string;
 				store: { asoScore: number; issues: { id: string }[] };
 			};
 		};
 		expect(body.status).toBe("ready");
 		expect(body.report.country).toBe("us");
+		// The draft of this market, not the first one of any language.
+		expect(body.report.language).toBe("en-US");
 		expect(body.report.store.asoScore).toBeGreaterThan(0);
 		expect(body.report.store.asoScore).toBeLessThanOrEqual(100);
 		expect(body.report.keywords.length).toBeGreaterThan(0);
@@ -323,6 +335,99 @@ describe("app audit", () => {
 			true,
 		);
 		await waitForReady(appId);
+	});
+
+	it("scores the draft of the listing a market shows", async () => {
+		stubItunes();
+		const { appId, storeId } = await seedApp(getTestWorkspaceId());
+		storeIds.push(storeId);
+		const audited = async (country: string, rows: [string, string][]) => {
+			await db.delete(listings).where(eq(listings.appId, appId));
+			await db.insert(listings).values(
+				rows.map(([source, language]) => ({
+					appId,
+					language,
+					source,
+					title: `Pomo ${language}`,
+				})),
+			);
+			const { draft, language } = await AuditService.forApp(
+				appId,
+				getTestWorkspaceId(),
+				{ country },
+			);
+			return { draft: draft !== null, language };
+		};
+		// The store shows en-US there, and nobody changed that one.
+		expect(
+			await audited("us", [
+				["remote", "en-GB"],
+				["remote", "en-US"],
+				["draft", "en-GB"],
+			]),
+		).toEqual({ draft: false, language: "en-US" });
+		// A new listing for this market counts before the store has it.
+		expect(
+			await audited("gb", [
+				["remote", "en-US"],
+				["draft", "en-US"],
+				["draft", "en-GB"],
+			]),
+		).toEqual({ draft: true, language: "en-GB" });
+		// No listing in the language of the market: the English one is shown.
+		expect(
+			await audited("pl", [
+				["remote", "de-DE"],
+				["remote", "en-US"],
+				["draft", "de-DE"],
+				["draft", "en-US"],
+			]),
+		).toEqual({ draft: true, language: "en-US" });
+		expect(
+			await audited("us", [
+				["remote", "de-DE"],
+				["draft", "de-DE"],
+			]),
+		).toEqual({ draft: true, language: "de-DE" });
+	});
+
+	it("takes proposals from the audit that speaks the wanted language", async () => {
+		const { appId, storeId } = await seedApp(getTestWorkspaceId());
+		storeIds.push(storeId);
+		const audit = (country: string, language: string) => ({
+			appId,
+			country,
+			report: {
+				keywords: [],
+				language,
+				recommendable: [],
+				store: { issues: [], themes: [] },
+			} as unknown as AppAuditReport,
+			storeScore: 50,
+		});
+		await db
+			.insert(appAudits)
+			.values([
+				audit("de", "de-DE"),
+				audit("gb", "en-US"),
+				audit("us", "en-US"),
+				audit("pl", "pl"),
+			]);
+		const countryFor = async (query: string) => {
+			const res = await app.handle(
+				authRequest(
+					`http://localhost/api/apps/${appId}/audit/suggestions${query}`,
+				),
+			);
+			return ((await res.json()) as { country: string }).country;
+		};
+		expect(await countryFor("?language=pl")).toBe("pl");
+		expect(await countryFor("?language=de-AT")).toBe("de");
+		// Two markets speak it: the home market comes first.
+		expect(await countryFor("?language=en-US")).toBe("us");
+		// The home market, when no language is asked for or none fits.
+		expect(await countryFor("")).toBe("us");
+		expect(await countryFor("?language=ja")).toBe("us");
 	});
 
 	it("says that a measurement failed instead of measuring forever", async () => {

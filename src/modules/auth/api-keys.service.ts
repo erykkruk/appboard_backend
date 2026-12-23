@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { and, desc, eq, isNull } from "drizzle-orm";
+import type { ApiKeyAccess } from "@/config/const";
 import { sha256Hex } from "@/utils/crypto";
 import { db } from "@/utils/db";
 import { apiKeys } from "@/utils/db/schema";
@@ -23,15 +24,16 @@ export const ApiKeysService = {
 	 * Mint a new API key. Returns the plaintext token exactly once — only the
 	 * sha-256 hash and a short display prefix are persisted.
 	 */
-	async create(workspaceId: string, name: string) {
+	async create(workspaceId: string, name: string, access?: ApiKeyAccess) {
 		const token = generateToken();
 		const keyHash = sha256Hex(token);
 		const prefix = token.slice(0, DISPLAY_PREFIX_LENGTH);
 
 		const [created] = await db
 			.insert(apiKeys)
-			.values({ keyHash, name, prefix, workspaceId })
+			.values({ access, keyHash, name, prefix, workspaceId })
 			.returning({
+				access: apiKeys.access,
 				id: apiKeys.id,
 				name: apiKeys.name,
 				prefix: apiKeys.prefix,
@@ -44,6 +46,7 @@ export const ApiKeysService = {
 	async list(workspaceId: string) {
 		return db
 			.select({
+				access: apiKeys.access,
 				createdAt: apiKeys.createdAt,
 				id: apiKeys.id,
 				lastUsedAt: apiKeys.lastUsedAt,
@@ -57,15 +60,21 @@ export const ApiKeysService = {
 	},
 
 	/**
-	 * Resolve a plaintext bearer token to its workspace. Returns null when the
-	 * token is unknown or revoked. Best-effort touches `lastUsedAt`.
+	 * Resolve a plaintext bearer token to its workspace and access. Returns null
+	 * when the token is unknown or revoked. Best-effort touches `lastUsedAt`.
 	 */
-	async resolveToken(
-		token: string,
-	): Promise<{ id: string; workspaceId: string } | null> {
+	async resolveToken(token: string): Promise<{
+		access: ApiKeyAccess;
+		id: string;
+		workspaceId: string;
+	} | null> {
 		const keyHash = sha256Hex(token);
 		const [row] = await db
-			.select({ id: apiKeys.id, workspaceId: apiKeys.workspaceId })
+			.select({
+				access: apiKeys.access,
+				id: apiKeys.id,
+				workspaceId: apiKeys.workspaceId,
+			})
 			.from(apiKeys)
 			.where(and(eq(apiKeys.keyHash, keyHash), isNull(apiKeys.revokedAt)))
 			.limit(1);
@@ -76,7 +85,8 @@ export const ApiKeysService = {
 			.set({ lastUsedAt: new Date() })
 			.where(eq(apiKeys.id, row.id));
 
-		return row;
+		// A level this version does not know is limited, never full.
+		return { ...row, access: row.access === "full" ? "full" : "drafts" };
 	},
 
 	/** Revoke a key, scoped to the caller's workspace. */

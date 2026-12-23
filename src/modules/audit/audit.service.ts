@@ -253,19 +253,34 @@ export class AuditService {
 		appId: string,
 		language?: string,
 	): Promise<{
+		/** Market of the audit the proposals come from. */
+		country: string | null;
 		language: string | null;
 		source: "draft" | "remote" | null;
 		status: "ready" | "no-audit";
 		suggestions: Suggestion[];
 	}> {
-		const [row] = await db
+		const audits = await db
 			.select()
 			.from(appAudits)
-			.where(and(eq(appAudits.appId, appId), eq(appAudits.status, "ready")))
-			.limit(1);
+			.where(and(eq(appAudits.appId, appId), eq(appAudits.status, "ready")));
+		// Keywords belong to one market: take the audit that speaks the wanted
+		// language, else the one of the home market.
+		const home = await AuditService.resolveCountry(appId);
+		audits.sort(
+			(a, b) => Number(b.country === home) - Number(a.country === home),
+		);
+		const base = (code?: string) => code?.split("-")[0];
+		const row =
+			audits.find((a) => language && a.report?.language === language) ??
+			audits.find(
+				(a) => language && base(a.report?.language) === base(language),
+			) ??
+			audits[0];
 		const report = row?.report ?? null;
 		if (!report) {
 			return {
+				country: null,
 				language: null,
 				source: null,
 				status: "no-audit",
@@ -289,6 +304,7 @@ export class AuditService {
 			null;
 		if (!listing) {
 			return {
+				country: row.country,
 				language: wanted,
 				source: null,
 				status: "ready",
@@ -311,6 +327,7 @@ export class AuditService {
 			report.store.issues,
 		);
 		return {
+			country: row.country,
 			language: wanted,
 			source: listing.source === "draft" ? "draft" : "remote",
 			status: "ready",
@@ -802,20 +819,25 @@ export class AuditService {
 		appId: string,
 		storeApp: AuditApp,
 		keywords: KeywordScore[],
-		language?: string,
+		language: string,
 		options: AuditOptions = {},
 	): Promise<
 		(AuditResult & { changedFields: string[]; language: string }) | null
 	> {
-		const draftRows = await db
+		const rows = await db
 			.select()
 			.from(listings)
-			.where(and(eq(listings.appId, appId), eq(listings.source, "draft")));
-
-		if (draftRows.length === 0) return null;
-		const draftRow = language
-			? (draftRows.find((r) => r.language === language) ?? draftRows[0])
+			.where(eq(listings.appId, appId));
+		const draftRows = rows.filter((r) => r.source === "draft");
+		// The listing this market reads, a new one included. Without one in its
+		// language the store shows another there, in English when the app has it.
+		const shown =
+			pickListingForMarket(rows, language, storeApp.country) ??
+			pickListingForMarket(rows, "en-US", "us");
+		const draftRow = shown
+			? draftRows.find((r) => r.language === shown.language)
 			: draftRows[0];
+		if (!draftRow) return null;
 
 		const changedFields: string[] = [];
 		if (draftRow.title && draftRow.title !== storeApp.name) {

@@ -26,7 +26,11 @@ type DiffField = {
 };
 
 type DiffResponse = {
-	diffs: Array<{ language: string; fields: DiffField[] }>;
+	diffs: Array<{
+		fields: DiffField[];
+		isNewLanguage?: true;
+		language: string;
+	}>;
 };
 
 describe("Listings diffs", () => {
@@ -163,6 +167,7 @@ describe("Listings diffs", () => {
 
 		expect(json.diffs).toHaveLength(1);
 		expect(json.diffs[0].language).toBe("en-US");
+		expect(json.diffs[0].isNewLanguage).toBeUndefined();
 		expect(json.diffs[0].fields).toHaveLength(2);
 
 		const byField = new Map(json.diffs[0].fields.map((f) => [f.field, f]));
@@ -197,6 +202,7 @@ describe("Listings diffs", () => {
 
 		expect(json.diffs).toHaveLength(1);
 		expect(json.diffs[0].language).toBe("de-DE");
+		expect(json.diffs[0].isNewLanguage).toBe(true);
 		expect(json.diffs[0].fields).toHaveLength(2);
 
 		for (const field of json.diffs[0].fields) {
@@ -209,6 +215,44 @@ describe("Listings diffs", () => {
 	});
 
 	// ── Test 5: Multiple languages ────────────────────────────────
+
+	it("drops a language without a store text once its texts are cleared", async () => {
+		await resetListings(appIdA);
+		await insertRemote(appIdA, "en-US", { title: "Remote Title" });
+		const save = async (language: string, data: object) => {
+			const res = await app.handle(
+				authRequest(`${BASE}/apps/${appIdA}/listings/${language}`, {
+					body: JSON.stringify(data),
+					headers: { "content-type": "application/json" },
+					method: "PUT",
+				}),
+			);
+			expect(res.status).toBe(200);
+			const rows = await db
+				.select()
+				.from(listings)
+				.where(
+					and(
+						eq(listings.appId, appIdA),
+						eq(listings.language, language),
+						eq(listings.source, "draft"),
+					),
+				);
+			const { isRemoved = false } = (await res.json()) as {
+				isRemoved?: boolean;
+			};
+			expect(isRemoved).toBe(rows.length === 0);
+			return rows.length;
+		};
+		expect(await save("de", { shortDesc: "Kurz", title: "Titel" })).toBe(1);
+		expect(await save("de", { title: "" })).toBe(1);
+		expect(await save("de", { shortDesc: "" })).toBe(0);
+		expect(await save("de", { shortDesc: "" })).toBe(0);
+		// The editor starts a language without texts.
+		expect(await save("fr-FR", {})).toBe(1);
+		// Clearing a text the store has is a change to publish.
+		expect(await save("en-US", { title: "" })).toBe(1);
+	});
 
 	it("returns only languages with diffs sorted alphabetically", async () => {
 		await resetListings(appIdA);

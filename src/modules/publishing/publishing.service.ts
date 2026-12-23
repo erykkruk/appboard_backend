@@ -21,6 +21,7 @@ import {
 	watchPublishes,
 	whilePublishing,
 } from "@/modules/listings/text-changes";
+import { toVersionField } from "@/modules/listings/version-fields";
 import {
 	moveUntouchedVersionDraft,
 	overrideListingDraft,
@@ -481,17 +482,62 @@ async function processScreenshot(
 	return { buffer: processed, height: targetH, width: targetW };
 }
 
-const LISTING_FIELDS = [
-	"fullDesc",
-	"keywords",
-	"marketingUrl",
-	"privacyUrl",
-	"promoText",
-	"shortDesc",
-	"supportUrl",
-	"title",
-	"whatsNew",
-] as const;
+/** One pending text next to the one in the store, for whoever approves it. */
+export interface PendingTextDiff {
+	field: string;
+	newValue: string | null;
+	oldValue: string | null;
+	/** "version" = the App Store version editor, "listing" = the listing draft. */
+	source: "listing" | "version";
+}
+
+/** The pending texts of one language in one editor. */
+export interface PendingTextChange {
+	diffs: PendingTextDiff[];
+	fields: string[];
+	/** A listing draft from before 0.30.5, which may be out of date. */
+	isLeftover?: boolean;
+	/** The store has no texts in this language. */
+	isNewLanguage?: boolean;
+	language: string;
+}
+
+/**
+ * An edit in one editor also replaces the text that waits in the other, so one
+ * change can wait in both. It is listed once: with the listing, where it can be
+ * thrown out, or with the version when the listing draft is a leftover, which a
+ * push leaves out.
+ */
+function listedOnce(
+	listingChanges: PendingTextChange[],
+	versionChanges: PendingTextChange[],
+): PendingTextChange[] {
+	const without = (change: PendingTextChange, others: PendingTextChange[]) => {
+		const same = others
+			.filter((other) => other.language === change.language)
+			.flatMap((other) => other.diffs);
+		const diffs = change.diffs.filter(
+			(diff) =>
+				!same.some(
+					(other) =>
+						toVersionField(other.field) === toVersionField(diff.field) &&
+						sameText(other.newValue, diff.newValue),
+				),
+		);
+		return { ...change, diffs, fields: diffs.map((diff) => diff.field) };
+	};
+	return [
+		...listingChanges.map((change) =>
+			change.isLeftover ? without(change, versionChanges) : change,
+		),
+		...versionChanges.map((change) =>
+			without(
+				change,
+				listingChanges.filter((listing) => !listing.isLeftover),
+			),
+		),
+	].filter((change) => change.diffs.length > 0);
+}
 
 // Per-item outcome of publishAll. `ref` is the language (listings /
 // localizations) or the asset filename/id; `error` is set only when failed.
@@ -576,35 +622,83 @@ export class PublishingService {
 				),
 			);
 
-		const remoteListings = await db
-			.select()
-			.from(listings)
-			.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
+		const diffsByLang = new Map(
+			(await ListingsService.getDraftDiffs(appId)).map((d) => [
+				d.language,
+				d.fields,
+			]),
+		);
 
-		const remoteByLang = new Map(remoteListings.map((l) => [l.language, l]));
+		const storeTexts = await Promise.all([
+			db
+				.select({ language: listings.language })
+				.from(listings)
+				.where(and(eq(listings.appId, appId), eq(listings.source, "remote"))),
+			db
+				.select({ language: versionLocalizations.language })
+				.from(versionLocalizations)
+				.where(
+					and(
+						eq(versionLocalizations.appId, appId),
+						eq(versionLocalizations.source, "remote"),
+					),
+				),
+		]);
+		const storeLanguages = new Set(
+			storeTexts.flat().map(({ language }) => language),
+		);
+		// A connected store without a single text was not read yet, so nothing is
+		// known about its languages.
+		const isNewLanguage = (language: string) =>
+			!storeLanguages.has(language) &&
+			(storeLanguages.size > 0 || app.store.connectionMode !== "api");
 
-		const listingChanges = dirtyDrafts
-			.flatMap(({ language, leftoverFields, ...draft }) => {
-				const fields = Object.keys(
-					changedText(LISTING_FIELDS, draft, remoteByLang.get(language)),
-				);
-				const isLeftover = (field: string) => leftoverFields.includes(field);
+		let listingChanges = dirtyDrafts
+			.flatMap(({ language, leftoverFields }): PendingTextChange[] => {
+				const diffs = (diffsByLang.get(language) ?? [])
+					// Only what a publish sends: it leaves a field without a draft
+					// text alone, and the App Store has no video address.
+					.filter(
+						(diff) =>
+							diff.newValue !== null &&
+							!(diff.field === "videoUrl" && app.store.type === "app_store"),
+					)
+					.map((diff): PendingTextDiff => ({ ...diff, source: "listing" }));
+				const isLeftover = ({ field }: PendingTextDiff) =>
+					leftoverFields.includes(field);
+				const change = (part: PendingTextDiff[]): PendingTextChange => ({
+					diffs: part,
+					fields: part.map((diff) => diff.field),
+					language,
+					...(isNewLanguage(language) ? { isNewLanguage: true } : {}),
+				});
 				return [
-					{ fields: fields.filter((f) => !isLeftover(f)), language },
-					{ fields: fields.filter(isLeftover), isLeftover: true, language },
+					change(diffs.filter((diff) => !isLeftover(diff))),
+					{ ...change(diffs.filter(isLeftover)), isLeftover: true },
 				];
 			})
-			.filter((c) => c.fields.length > 0);
+			.filter((c) => c.diffs.length > 0);
 
 		// App Store listing content lives in per-version localizations, NOT the
 		// `listings` table — fold dirty version-localization drafts into the same
 		// listing-changes summary so the push flow sees (and can push) them.
 		if (app.store.type === "app_store") {
-			const versionLocChanges =
-				await PublishingService.getDirtyVersionLocalizationChanges(appId);
-			listingChanges.push(...versionLocChanges);
-			if (await PublishingService.hasUnsentCopyright(appId)) {
+			listingChanges = listedOnce(
+				listingChanges,
+				await PublishingService.getDirtyVersionLocalizationChanges(appId),
+			);
+			const copyright = await PublishingService.unsentCopyright(appId);
+			if (copyright) {
 				listingChanges.push({
+					// The new text replaces the synced one, so the old one is unknown.
+					diffs: [
+						{
+							field: COPYRIGHT_REF,
+							newValue: copyright,
+							oldValue: null,
+							source: "version",
+						},
+					],
 					fields: [COPYRIGHT_REF],
 					language: COPYRIGHT_REF,
 				});
@@ -628,7 +722,14 @@ export class PublishingService {
 				.where(eq(appVersions.appId, appId));
 
 			if (cachedVersions.length > 0) {
-				const latest = cachedVersions[0];
+				// The rows come in no order, and an old version is no base for the
+				// number of the next one.
+				const [newest] = cachedVersions.toSorted((a, b) =>
+					b.versionString.localeCompare(a.versionString, undefined, {
+						numeric: true,
+					}),
+				);
+				const latest = cachedVersions.find((v) => v.isEditable) ?? newest;
 				version = {
 					isEditable: latest.isEditable,
 					state: latest.state,
@@ -659,17 +760,20 @@ export class PublishingService {
 		};
 	}
 
-	private static async hasUnsentCopyright(appId: string): Promise<boolean> {
-		const unsent = await db.$count(
-			appVersions,
-			and(
-				eq(appVersions.appId, appId),
-				inArray(appVersions.state, EDITABLE_VERSION_STATES),
-				eq(appVersions.copyrightDirty, true),
-				ne(appVersions.copyright, ""),
-			),
-		);
-		return unsent > 0;
+	private static async unsentCopyright(appId: string): Promise<string | null> {
+		const [version] = await db
+			.select({ copyright: appVersions.copyright })
+			.from(appVersions)
+			.where(
+				and(
+					eq(appVersions.appId, appId),
+					inArray(appVersions.state, EDITABLE_VERSION_STATES),
+					eq(appVersions.copyrightDirty, true),
+					ne(appVersions.copyright, ""),
+				),
+			)
+			.limit(1);
+		return version?.copyright ?? null;
 	}
 
 	static async getPushPreview(appId: string) {
@@ -2164,9 +2268,10 @@ export class PublishingService {
 
 	/**
 	 * Summarize dirty App Store version-localization drafts as listing changes
-	 * (`{ language, fields }`) so the overview/push-preview surfaces them the same
-	 * way as Google Play listing edits. Only versions that can still be edited:
-	 * the store takes no change to the others, so those drafts are not pending.
+	 * (`{ language, fields, diffs }`) so the overview/push-preview surfaces them
+	 * the same way as Google Play listing edits. Only versions that can still be
+	 * edited: the store takes no change to the others, so those drafts are not
+	 * pending.
 	 */
 	static async getDirtyVersionLocalizationChanges(appId: string) {
 		const rows = await db
@@ -2189,13 +2294,29 @@ export class PublishingService {
 			byVersionLang.set(`${vl.versionId}:${vl.language}:${vl.source}`, vl);
 		}
 
-		const changes: { fields: string[]; language: string }[] = [];
+		const changes: PendingTextChange[] = [];
 		for (const row of rows) {
 			const vl = row.version_localizations;
 			if (vl.source !== "draft" || !vl.isDirty) continue;
 			const remote = byVersionLang.get(`${vl.versionId}:${vl.language}:remote`);
-			const fields = Object.keys(changedText(VERSION_LOC_FIELDS, vl, remote));
-			if (fields.length > 0) changes.push({ fields, language: vl.language });
+			const diffs: PendingTextDiff[] = [];
+			for (const field of VERSION_LOC_FIELDS) {
+				const draftVal = vl[field];
+				if (draftVal === null || sameText(draftVal, remote?.[field])) continue;
+				diffs.push({
+					field,
+					newValue: draftVal,
+					oldValue: remote?.[field] ?? null,
+					source: "version",
+				});
+			}
+			if (diffs.length > 0) {
+				changes.push({
+					diffs,
+					fields: diffs.map((diff) => diff.field),
+					language: vl.language,
+				});
+			}
 		}
 		return changes;
 	}

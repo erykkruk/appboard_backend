@@ -1433,6 +1433,74 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		});
 	});
 
+	it("lists a change once that waits in both editors", async () => {
+		await seedListing("en-US", { title: "New title" });
+		await seedVersionText("en-US", {
+			description: "Old description",
+			title: "Old title",
+		});
+		await editVersion("en-US", { description: "Typed", whatsNew: "Notes" });
+
+		const pending = async () =>
+			(await PublishingService.getOverview(appId)).listings.changes.map(
+				({ diffs, language }) => [
+					language,
+					...diffs.map(({ field, source }) => `${source} ${field}`),
+				],
+			);
+
+		expect(await pending()).toEqual([
+			["en-US", "listing fullDesc", "listing title", "listing whatsNew"],
+		]);
+
+		// Two different texts stay apart: a person has to see both.
+		await db
+			.update(listings)
+			.set({ fullDesc: "Older" })
+			.where(and(eq(listings.appId, appId), eq(listings.source, "draft")));
+		expect(await pending()).toEqual([
+			["en-US", "listing fullDesc", "listing title", "listing whatsNew"],
+			["en-US", "version description"],
+		]);
+
+		// Keeping the store text takes the change back in both editors.
+		await ListingsService.updateDraft(appId, "en-US", { whatsNew: "" });
+		expect((await editorText("en-US"))?.whatsNew ?? "").toBe("");
+	});
+
+	it("tells a language the store does not have from one without a name", async () => {
+		await db.insert(listings).values([
+			{ appId, language: "pl", source: "remote" },
+			{ appId, isDirty: true, language: "pl", source: "draft", title: "Nowa" },
+			{
+				appId,
+				fullDesc: "Texte",
+				isDirty: true,
+				language: "fr-FR",
+				source: "draft",
+			},
+		]);
+		const changes = async () =>
+			(await PublishingService.getOverview(appId)).listings.changes
+				.map(({ isNewLanguage = false, language }) => [language, isNewLanguage])
+				.sort();
+		expect(await changes()).toEqual([
+			["fr-FR", true],
+			["pl", false],
+		]);
+
+		// Nothing was read from the store: no language can be called new.
+		asc.down = appleRefusal("Down", "503");
+		await db
+			.delete(listings)
+			.where(and(eq(listings.appId, appId), eq(listings.source, "remote")));
+		await db.delete(appVersions).where(eq(appVersions.appId, appId));
+		expect(await changes()).toEqual([
+			["fr-FR", false],
+			["pl", false],
+		]);
+	});
+
 	describe("an edit that replaces a text of the listing draft", () => {
 		beforeEach(async () => {
 			await seedListing("en-US", { fullDesc: "Written for an hour" });
@@ -1689,7 +1757,7 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 			const { listings: pending } = await overview();
 
-			expect(pending.changes).toEqual([
+			expect(pending.changes).toMatchObject([
 				{ fields: ["title"], language: "en-US" },
 				{ fields: ["fullDesc"], isLeftover: true, language: "pl" },
 			]);
@@ -1758,7 +1826,7 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 			expect(
 				(await PublishingService.getOverview(appId)).listings.changes,
-			).toEqual([{ fields: ["title"], language: "en-US" }]);
+			).toMatchObject([{ fields: ["title"], language: "en-US" }]);
 			expect(
 				await PublishingService.publishAll(appId, { submitForReview: true }),
 			).toMatchObject({
@@ -1924,7 +1992,9 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		const descriptions = () =>
 			asc.updates.map((u) => u.attributes?.description).filter(Boolean);
 		const pending = async () =>
-			(await PublishingService.getOverview(appId)).listings.changes;
+			(await PublishingService.getOverview(appId)).listings.changes.map(
+				({ diffs: _diffs, ...change }) => change,
+			);
 		const older = { fields: ["fullDesc"], isLeftover: true, language: "en-US" };
 
 		beforeEach(async () => {
@@ -2012,6 +2082,24 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 				{ name: "New title" },
 			]);
 			expect(await pending()).toEqual([older]);
+		});
+
+		it("are not listed when the version editor sends the same text", async () => {
+			await editVersion("en-US", { whatsNew: "December notes" });
+			await db
+				.update(versionLocalizations)
+				.set({ description: OLDER })
+				.where(
+					and(
+						eq(versionLocalizations.appId, appId),
+						eq(versionLocalizations.source, "draft"),
+					),
+				);
+
+			expect(await pending()).toEqual([
+				{ fields: ["whatsNew"], language: "en-US" },
+				{ fields: ["description"], language: "en-US" },
+			]);
 		});
 
 		it("are new texts once they were edited", async () => {
@@ -2152,7 +2240,18 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 
 		expect(hasPendingChanges).toBe(true);
 		expect(pending.changes).toEqual([
-			{ fields: ["copyright"], language: "copyright" },
+			{
+				diffs: [
+					{
+						field: "copyright",
+						newValue: "2026 Mine",
+						oldValue: null,
+						source: "version",
+					},
+				],
+				fields: ["copyright"],
+				language: "copyright",
+			},
 		]);
 	});
 
@@ -2283,11 +2382,10 @@ describe("publishing to App Store Connect reports what Apple refused", () => {
 		await ListingsService.updateDraft(appId, "en-US", { promoText: "" });
 		await editVersion("en-US", { description: "From the version" });
 		expect(
-			(await PublishingService.getOverview(appId)).listings.changes,
-		).toEqual([
-			{ fields: ["fullDesc"], language: "en-US" },
-			{ fields: ["description"], language: "en-US" },
-		]);
+			(await PublishingService.getOverview(appId)).listings.changes.map(
+				({ fields, language }) => ({ fields, language }),
+			),
+		).toEqual([{ fields: ["fullDesc"], language: "en-US" }]);
 
 		await PublishingService.publishVersionLocalizations(appId, VERSION);
 

@@ -30,8 +30,6 @@ export const SUMMARY_RESEARCH_TEXT_LIMIT = 220;
 /** "Send a test summary now": a handful per hour per workspace. */
 export const TEST_SEND_MAX_PER_HOUR = 5;
 
-export const DEFAULT_PANEL_URL = "https://app.appboard.dev";
-
 export interface SummaryMover {
 	country: string;
 	/** Positive = moved up. Null when one of the two checks had no position. */

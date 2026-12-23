@@ -43,6 +43,7 @@ describe("Error utilities", () => {
 
 	it("errors object contains all expected error types", () => {
 		const expectedKeys = [
+			"apiKeyAccess",
 			"badRequest",
 			"encryptionFailed",
 			"forbidden",

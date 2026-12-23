@@ -3,22 +3,7 @@ import { EDITABLE_VERSION_STATES } from "@/providers/app-store";
 import { appVersions, listings, versionLocalizations } from "@/utils/db/schema";
 import { changedText, sameText, untouchedFields } from "./draft-sync";
 import type { Transaction } from "./text-changes";
-
-/**
- * The App Store text of a language is kept twice: in `listings` and per version
- * in `version_localizations`. Both drafts are compared with their own store
- * row, so whatever one of them sends has to reach the store row of the other.
- */
-const VERSION_FIELDS = {
-	fullDesc: "description",
-	keywords: "keywords",
-	marketingUrl: "marketingUrl",
-	promoText: "promotionalText",
-	shortDesc: "subtitle",
-	supportUrl: "supportUrl",
-	title: "title",
-	whatsNew: "whatsNew",
-} as const;
+import { VERSION_FIELDS } from "./version-fields";
 
 type ListingField = keyof typeof VERSION_FIELDS;
 type VersionField = (typeof VERSION_FIELDS)[ListingField];

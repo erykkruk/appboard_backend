@@ -3,6 +3,7 @@ import { status } from "elysia";
 type ErrorData = { [key: string]: unknown; info?: string };
 
 export const errors = {
+	apiKeyAccess: { code: "API_KEY_ACCESS", status: 403 },
 	badRequest: { code: "BAD_REQUEST", status: 400 },
 	encryptionFailed: { code: "ENCRYPTION_FAILED", status: 500 },
 	forbidden: { code: "FORBIDDEN", status: 403 },
