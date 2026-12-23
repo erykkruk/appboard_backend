@@ -210,10 +210,11 @@ describe("bulk copy", () => {
 			"minutnik",
 		]);
 
+		// The languages come in no order, and de-DE has a title change as well.
 		const title = body.changes.find(
-			(c) => c.part === "listings" && c.field === "title",
+			(c) =>
+				c.part === "listings" && c.field === "title" && c.language === "en-US",
 		);
-		expect(title?.language).toBe("en-US");
 		expect(title?.before).toBe("Old target title");
 		expect(title?.after).toBe(SOURCE_TITLE);
 		// fullDesc is identical on both sides, so it is not a change.
