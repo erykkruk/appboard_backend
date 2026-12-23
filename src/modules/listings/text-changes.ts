@@ -24,6 +24,9 @@ export async function changeTexts<T>(
 	});
 }
 
+/** Follows the reason when the store refused only a part of a language. */
+export const OTHERS_SAVED = "(the other changes of this language were saved)";
+
 /** Why a read of the store was refused or dropped. */
 export const PUBLISH_RUNNING =
 	"Changes of this app are being published. Sync again when that is done.";

@@ -14,6 +14,7 @@ import { createLogger } from "@/utils/logger";
 import { changedText, sameText, untouchedFields } from "./draft-sync";
 import {
 	changeTexts,
+	OTHERS_SAVED,
 	PUBLISH_RUNNING,
 	type Transaction,
 	watchPublishes,
@@ -67,6 +68,14 @@ type TranslationResults = Record<
 export type UndoData = {
 	/** The fields among them that were older texts before. */
 	leftoverFields: string[];
+};
+
+type SavedDraft = {
+	/** Texts an undo left alone: somebody has saved another one since. */
+	changedSince?: ListingField[];
+	listing: ListingRow;
+	/** Unsent texts of the version editor that are gone now. */
+	replacedVersionDraft?: ListingText;
 };
 
 function textsOf(row: ListingRow) {
@@ -464,10 +473,6 @@ export class ListingsService {
 		return { draft: draft ?? null, remote: remote ?? null };
 	}
 
-	/**
-	 * Saves an edit. `replacedVersionDraft` holds the texts that waited in the
-	 * version editor for the same fields and are gone now.
-	 */
 	static async updateDraft(
 		appId: string,
 		language: string,
@@ -491,15 +496,24 @@ export class ListingsService {
 			language: string;
 			store: { connectionMode: string };
 		},
-		data: UpdateDraftData,
+		edit: UpdateDraftData,
 		undo?: UndoData,
-	): Promise<{ listing: ListingRow; replacedVersionDraft?: ListingText }> {
+	): Promise<SavedDraft> {
+		const data = { ...edit };
 		const { draft, remote } = await ListingsService.readTexts(
 			tx,
 			appId,
 			language,
 		);
 		const before = draft?.isDirty ? draft : remote;
+		const changedSince = LISTING_FIELDS.filter(
+			(f) =>
+				undo &&
+				data[f] !== undefined &&
+				!sameText(before?.[f], remote?.[f]) &&
+				!sameText(before?.[f], data[f]),
+		);
+		for (const field of changedSince) delete data[field];
 		const edited = LISTING_FIELDS.filter(
 			(f) => data[f] !== undefined && !sameText(data[f], before?.[f]),
 		);
@@ -556,6 +570,7 @@ export class ListingsService {
 
 		return {
 			listing,
+			...(changedSince.length > 0 ? { changedSince } : {}),
 			...(Object.keys(replacedVersionDraft).length > 0
 				? { replacedVersionDraft }
 				: {}),
@@ -762,7 +777,7 @@ export class ListingsService {
 					failures.push({
 						error:
 							savedFields.length > 0
-								? `${errorMessage(err)} (the other changes of this language were saved)`
+								? `${errorMessage(err)} ${OTHERS_SAVED}`
 								: errorMessage(err),
 						language: draft.language,
 					});

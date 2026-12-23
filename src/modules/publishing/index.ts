@@ -330,7 +330,8 @@ export const publishingController = new Elysia({ prefix: "/apps" })
 				whatsNew: t.Optional(t.String()),
 			}),
 			detail: {
-				description: "Update a version localization",
+				description:
+					"Update a version localization. `replacedListingDraft` holds unsent texts of the listing draft that the edit replaced",
 				tags: ["Publishing"],
 			},
 			params: t.Object({
