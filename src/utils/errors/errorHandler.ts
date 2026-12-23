@@ -1,4 +1,4 @@
-import Elysia from "elysia";
+import Elysia, { ValidationError } from "elysia";
 import config from "@/config";
 import { ErrorLogService } from "@/modules/system/error-log.service";
 import { errorMessage } from "@/utils/errors";
@@ -10,6 +10,44 @@ const isProd = config.NODE_ENV === "production";
 
 // Client aborts and route-miss noise aren't worth persisting to the DB.
 const NON_PERSISTED_CODES = new Set(["NOT_FOUND", "PARSE"]);
+
+/** Set by the auth guard; absent on public routes and without a session. */
+type GuardContext = { userId?: string | null; workspaceId?: string | null };
+
+/** Names of the properties a schema declares, at any depth. */
+function declaredFields(
+	schema: unknown,
+	names = new Set<string>(),
+): Set<string> {
+	if (!schema || typeof schema !== "object") return names;
+	const { properties } = schema as { properties?: object };
+	for (const name of Object.keys(properties ?? {})) names.add(name);
+	for (const child of Object.values(schema)) declaredFields(child, names);
+	return names;
+}
+
+/**
+ * Part of the request, path of the field and what was expected, e.g.
+ * "Invalid body at /items/0/title: Expected string". Never the received value;
+ * a key the schema does not declare is the sender's own text and reads "*".
+ */
+function describeValidationError(error: ValidationError): string {
+	const part = `Invalid ${error.type}`;
+	const issue = error.valueError;
+	// Only TypeBox issues have a schema; their message is built from it alone.
+	if (!issue?.schema) return part;
+	const { validator } = error as { validator: { schema?: unknown } };
+	const fields = declaredFields(validator.schema ?? validator);
+	const path = issue.path.replace(/[^/]+/g, (key) =>
+		fields.has(key) || /^\d{1,4}$/.test(key) ? key : "*",
+	);
+	return `${part}${path ? ` at ${path}` : ""}: ${issue.message}`;
+}
+
+function extractErrorMessage(error: unknown): string {
+	if (error instanceof ValidationError) return describeValidationError(error);
+	return errorMessage(error);
+}
 
 export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 	{ as: "global" },
@@ -28,15 +66,25 @@ export const errorHandler = new Elysia({ name: "errorHandler" }).onError(
 		// are visible without SSH. Fire-and-forget + secret-scrubbed in the service.
 		const persist = (statusCode: number, errCode: string) => {
 			if (NON_PERSISTED_CODES.has(String(code)) || statusCode < 400) return;
-			ErrorLogService.record({
-				code: errCode,
-				context: { elysiaCode: code },
-				level: statusCode >= 500 ? "error" : "warn",
-				message: errorMessage(error),
-				method,
-				path,
-				statusCode,
-			});
+			try {
+				ErrorLogService.record({
+					code: errCode,
+					context: { elysiaCode: code },
+					level: statusCode >= 500 ? "error" : "warn",
+					message: extractErrorMessage(error),
+					method,
+					path,
+					statusCode,
+					// Read one by one: Elysia scans the source of this hook, and a bare
+					// `ctx` down here would make it consume the body of every request
+					// before routes that read it themselves (/api/auth/*).
+					userId: (ctx as GuardContext).userId,
+					workspaceId: (ctx as GuardContext).workspaceId,
+				});
+			} catch (err) {
+				// Logging must never replace the answer to the client.
+				log.warn({ err }, "Failed to record error log");
+			}
 		};
 
 		switch (code) {

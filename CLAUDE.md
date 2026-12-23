@@ -97,6 +97,8 @@ buildError("notFound", { info: "App not found" });
 
 All errors are typed via the `errors` object. Never throw raw errors.
 
+`errorHandler` records failed requests in `error_logs` with the workspace and user of the request; a validation error is stored as request part, field path and expectation, never with a received value. `GET /api/system/logs` returns the caller's workspace on the hosted edition and the whole server when self-hosted.
+
 ## Multi-tenancy (Workspace Scoping)
 
 All data is workspace-scoped. Every endpoint MUST operate within the authenticated user's workspace context.
@@ -106,6 +108,7 @@ All data is workspace-scoped. Every endpoint MUST operate within the authenticat
 - Every app-scoped endpoint must call `verifyAppOwnership(appId, workspaceId!)` (joins through stores)
 - Service methods that query data MUST filter by `workspaceId` — never return cross-workspace results
 - Settings use `(workspaceId, key)` unique constraint — same key can exist per workspace
+- A setting that holds a secret belongs in `SENSITIVE_KEYS` (`settings.service.ts`): encrypted on save, masked in the list, and `SettingsService.encryptStoredSecrets()` brings stored rows to that form at every start
 
 ### Testing workspace context
 - ALL tests MUST run authenticated via `authRequest()` from `test/setup.ts` (workspace A)
@@ -211,7 +214,7 @@ One call behind the whole tracker view for a single market - the panel cannot li
 
 - **Runs** are `rank_snapshots` grouped by UTC day (same day key the score snapshots use); two checks a day means the later one wins the day. Per run: measured / ranked / top10 / average difficulty.
 - **Movement** compares the two most recent run days. `entered` and `dropped` are their own kinds - turning "outside the scan" into a number would invent a position nobody measured.
-- **`metadataGap`** = terms our own title / subtitle / keyword field targets while the store does not rank us; **`metadataUntracked`** = keyword-field terms with no tracking at all (candidates, not gaps). Metadata is read from the LIVE listing of the market's language (`source = "remote"` first): a draft nobody can search for cannot explain a ranking.
+- **`metadataGap`** = terms our own title / subtitle / keyword field targets while the store does not rank us; **`metadataUntracked`** = keyword-field terms with no tracking at all (candidates, not gaps). Metadata is the text recorded with the market's newest measurement (`rank_snapshots.listing_version_id` -> `listing_versions`: live version, market language from `marketListingLanguage`); only without one the LIVE synced listing of the market's language (`source = "remote"` first). A draft nobody can search for cannot explain a ranking. Never use `langFor` (Play scraper map, 7 countries, everything else `en`) for a market's listing language: until 0.30.3 it made cz/hu/tr boards read the English listing and `metadataFields` empty.
 - Keywords that were measured but are no longer tracked stay on the board - dropping them would erase their history. Horizon: 180 days.
 
 ## Downloads per keyword (`GET /apps/:id/tracking/keyword-downloads?country=`, 0.30.0)
@@ -271,7 +274,7 @@ One call behind the whole tracker view for a single market - the panel cannot li
 Every rank snapshot remembers which store listing was live when it was measured, so "with version X (and its title / subtitle / keywords) keyword K in country C was at N" is a query, not a guess.
 
 - **Table `listing_versions`** (migration 0038): one row per (app, listing language) per distinct state = store version + the ranking text (title, subtitle / Play short description, iOS keyword field), with a sha256 `fingerprint`. A new row only when the state differs from the NEWEST row of that (app, language), so A -> B -> A is three rows and each row is one contiguous period (`firstSeenAt` .. `lastSeenAt`). `language` NULL = no listing fits the market. `rank_snapshots.listing_version_id` (nullable, `ON DELETE SET NULL`) points at it; NULL = unknown.
-- **Recording** (`ListingVersionService.recordForRun`, start of every rank check): ONE public store call per run for the live version (iTunes Lookup `version` + `currentVersionReleaseDate`; Play page `version` + `updated`, "Varies with device" = unknown) through the rank-check throttle (`StorePacer`). Text comes from AppBoard's synced data, no extra store calls: iOS = the `version_localizations` of the live version string (falls back to the synced `listings` when that version is not synced yet), Play = synced `listings` (`remote`). Country -> listing language: `marketListingLanguage` (regional variant first: en-GB in gb, es-419 for Latin America on Play, zh-Hant in tw; `EXTRA_MARKET_LANGUAGE` covers the markets the audit map skips - never treat a country code as a language code, ar = Argentina, ca = Canada). A failed version lookup never fails the run: the state is recorded with version NULL.
+- **Recording** (`ListingVersionService.recordForRun`, start of every rank check): one public store call per run for the live version (iTunes Lookup `version` + `currentVersionReleaseDate`; Play page `version` + `updated`, "Varies with device" = unknown) through the rank-check throttle (`StorePacer`), asked in the default country (`us`) first and in up to `VERSION_LOOKUP_COUNTRIES` (3) storefronts of the run: a storefront without the app answers "not found" (App Store Andorra `ad`, which sorts first), and asking only the first country left every Buzzin iOS measurement from 2026-11-06 to 0.30.3 as `unknown`. Backfill reads history from `us` for the same reason. Text comes from AppBoard's synced data, no extra store calls: iOS = the `version_localizations` of the live version string; when that version is not synced yet, the newest synced version BELOW it (`syncedVersionAtOrBefore`, numeric compare; never a newer one, that is a draft or in review), and only when nothing at or below it is synced, the `listings` table. Reason: `listings` keeps whatever the last listing sync wrote (Buzzin 2026-11-27: text from 14.10 and 6 of 40 languages), while every release the team ships without opening publishing has no `app_versions` row. History rebuilds (`versionKeywordsOnly`) never borrow another version's keywords. Play = synced `listings` (`remote`). Country -> listing language: `marketListingLanguage` (regional variant first: en-GB in gb, es-419 for Latin America on Play, zh-Hant in tw; `EXTRA_MARKET_LANGUAGE` covers the markets the audit map skips - never treat a country code as a language code, ar = Argentina, ca = Canada). A failed version lookup never fails the run: the state is recorded with version NULL.
 - **Text is as fresh as the last sync.** There is no scheduled listing sync, so a release whose text AppBoard has not synced yet is recorded with the previous text and gets a new state once synced. ASC title/subtitle in `version_localizations` are the CURRENT appInfo on every version row (sync overwrites them); only the keyword field is really per version.
 - **Backfill** (`ListingVersionService.backfill`, before recording, once per app, marker app event `listing_versions_backfilled`, not a chart event): snapshots older than the first observed state are matched to the release live at that time. App Store: the "Version History" sheet of the public app page (`parseAppStoreVersionHistory`, the page lists the latest ~25 releases). Play: no history exists, only the live version and its update date. Rows are `inferred = true`, carry only the keyword field (iOS per-version keywords; titles of the past are unknown). Snapshots older than the oldest known release stay NULL. A store that could not be read is retried on the next run (no marker).
 - **API**: `GET /apps/:id/tracking/by-version?country=` (MCP `tracking_get_by_version`): versions newest first (`key` = version string or `unknown`, release date, measured period, measurements, newest listing text, `changedFields` vs the previous version - only fields known on both sides, `inferred`), per keyword cells by version key (`last`, `best`, `measurements`, `ranked`, `delta` = previous version's last minus this last, positive = up). `GET /tracking/history` snapshots carry `version`.
@@ -308,7 +311,7 @@ Six Android stores behind the `MULTI_STORE` feature flag, each with a real provi
 
 Credentials go through the E2EE vault exactly like the primary stores. `credentials.mock === true` still routes to `MockStoreProvider` for the demo seed.
 
-## Publish results (0.30.4)
+## Publish results (0.30.5)
 
 A publish answer is what a person (or an agent) acts on, so it must say what the store took and what it refused.
 
