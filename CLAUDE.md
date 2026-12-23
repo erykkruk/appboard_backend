@@ -10,7 +10,7 @@ Website - /Users/erykkruk/Development/Github/AppBoard/appboard_website
 
 | Category | Technology | Version |
 |----------|-----------|---------|
-| Runtime | Bun | 1.3.x |
+| Runtime | Bun | 1.4.4 (pinned in the Dockerfile; 1.3 loses database queries under parallel load) |
 | Framework | Elysia | 1.4.x |
 | Database | PostgreSQL | 18 |
 | ORM | Drizzle ORM | 0.45.x |
