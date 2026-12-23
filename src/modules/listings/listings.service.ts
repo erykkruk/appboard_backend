@@ -577,6 +577,8 @@ export class ListingsService {
 		}
 
 		const diffs: Array<{
+			/** The store has no texts in this language. */
+			isNewLanguage?: true;
 			language: string;
 			fields: Array<{
 				field: string;
@@ -606,7 +608,11 @@ export class ListingsService {
 			}
 
 			if (fields.length > 0) {
-				diffs.push({ fields, language });
+				diffs.push({
+					fields,
+					...(remote ? {} : { isNewLanguage: true }),
+					language,
+				});
 			}
 		}
 

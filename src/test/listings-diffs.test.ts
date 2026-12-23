@@ -26,7 +26,11 @@ type DiffField = {
 };
 
 type DiffResponse = {
-	diffs: Array<{ language: string; fields: DiffField[] }>;
+	diffs: Array<{
+		fields: DiffField[];
+		isNewLanguage?: true;
+		language: string;
+	}>;
 };
 
 describe("Listings diffs", () => {
@@ -163,6 +167,7 @@ describe("Listings diffs", () => {
 
 		expect(json.diffs).toHaveLength(1);
 		expect(json.diffs[0].language).toBe("en-US");
+		expect(json.diffs[0].isNewLanguage).toBeUndefined();
 		expect(json.diffs[0].fields).toHaveLength(2);
 
 		const byField = new Map(json.diffs[0].fields.map((f) => [f.field, f]));
@@ -197,6 +202,7 @@ describe("Listings diffs", () => {
 
 		expect(json.diffs).toHaveLength(1);
 		expect(json.diffs[0].language).toBe("de-DE");
+		expect(json.diffs[0].isNewLanguage).toBe(true);
 		expect(json.diffs[0].fields).toHaveLength(2);
 
 		for (const field of json.diffs[0].fields) {
